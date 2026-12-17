@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Convert a Standard MIDI File into small (frequency_hz, duration_ms) notes.
 
+This is the offline fallback tool. Normally the music Pico reads .mid files
+straight from /midi with adafruit_midi_parser. Use this tool to regenerate
+music_pico/songs.py, the fallback used when /midi has no readable .mid file.
+
 No third-party modules are needed.  Run with --list first to see the tracks.
 
     python3 tools/midi_to_notes.py song.mid
