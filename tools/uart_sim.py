@@ -6,25 +6,40 @@ dj_pico/code.py, replaces CircuitPython modules with small fakes, and runs
 both stations against a virtual clock, a virtual UART wire, and a fake PIO
 state machine with an 8-word TX FIFO fed by DMA (background_write).
 
+It also loads the vendored music_pico/lib/adafruit_midi_parser.py and reads
+the two real MIDI files in downloads/ through a temporary /midi folder.
+
 It checks:
-  1. The music Pico starts song 1 by itself, with no DJ commands.
+  1. The music Pico lists /midi/*.mid in sorted order, parses the first file
+     with adafruit_midi_parser, and plays it with no DJ commands.
   2. Typing "now" makes the music Pico pause, play jingle 2, play the robot
      voice, and resume the same song.
   3. Typing "id" plays jingle 1 and the STATION_ID line from lines.py.
-  4. Typing "song 2" switches the music Pico to song 2.
+  4. Typing "song 2" picks the second .mid file alphabetically.
   5. Unplugging the DJ Pico (cutting the UART wire) does not stop the music.
   6. Bad UART lines are ignored.
   7. An automatic DJ break works.
-  8. The PIO FIFO never runs dry during about 10.7 s of simulated audio.
+  8. Parsed notes for both real .mid files match tools/midi_to_notes.py.
+  9. A fake MemoryError in one .mid prints its name, skips to the next .mid.
+ 10. An empty /midi folder falls back to songs.py.
+ 11. preferred.mid is picked at boot; song 1/2 still use sorted order.
+ 12. The PIO FIFO never runs dry, and the parser is released after loading.
+
+Needs downloads/deltarune-ish.mid and
+ downloads/the-world-revolving-ish.mid.
 
 Run:  python3 tools/uart_sim.py
 """
 
 import contextlib
+import gc
 import importlib.util
 import io
+import shutil
 import sys
+import tempfile
 import types
+import weakref
 from collections import deque
 from pathlib import Path
 
@@ -33,6 +48,9 @@ MUSIC_DIR = ROOT / "music_pico"
 DJ_DIR = ROOT / "dj_pico"
 sys.path.insert(0, str(MUSIC_DIR))
 sys.path.insert(0, str(DJ_DIR))
+sys.path.insert(0, str(MUSIC_DIR / "lib"))   # vendored adafruit_midi_parser.py
+
+REAL_MIDI_NAMES = ("deltarune-ish.mid", "the-world-revolving-ish.mid")
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +315,10 @@ def load_module(name, path):
     return module
 
 
+def load_converter():
+    return load_module("old_midi_converter", ROOT / "tools" / "midi_to_notes.py")
+
+
 # ---------------------------------------------------------------------------
 # Timeline helpers
 # ---------------------------------------------------------------------------
@@ -395,6 +417,13 @@ def extract_break_slice(timeline, mark_before, mark_end):
 # Simulation
 # ---------------------------------------------------------------------------
 
+def song_table(song):
+    """Return a list of (freq, ms) pairs from a loaded or fallback song."""
+    if "freqs" in song:
+        return list(zip(song["freqs"], song["durations"]))
+    return list(song["notes"])
+
+
 def run_simulation():
     clock = FakeClock()
     console = FakeConsole()
@@ -403,10 +432,27 @@ def run_simulation():
     rp2pio.CURRENT.clock = clock
     supervisor.runtime = FakeRuntime(console)
 
+    source_dir = ROOT / "downloads"
+    for name in REAL_MIDI_NAMES:
+        assert (source_dir / name).is_file(), "missing MIDI test file: downloads/%s" % name
+    temp = tempfile.TemporaryDirectory(prefix="pico-radio-sim-")
+    temp_root = Path(temp.name)
+    midi_dir = temp_root / "midi"
+    midi_dir.mkdir()
+    for name in REAL_MIDI_NAMES:
+        shutil.copyfile(source_dir / name, midi_dir / name)
+
+    # Old converter output: the expected notes for both real MIDI files.
+    converter = load_converter()
+    old_tables = {}
+    for name in REAL_MIDI_NAMES:
+        old_tables[name] = list(converter.convert_midi(source_dir / name)["table"])
+
     # Load the real music Pico code and build its objects.
     busio.UART = lambda *a, **k: FakeUART("music", wire, clock, *a, **k)
     music = load_module("music_code", MUSIC_DIR / "code.py")
     music.time = clock
+    music.MIDI_DIR = str(midi_dir)
     music_uart = music.open_uart()
     transmitter = music.create_transmitter()
     station = music.MusicStation(music_uart, transmitter)
@@ -440,6 +486,29 @@ def run_simulation():
         assert uart.baudrate == 115200 and uart.timeout == 0
         assert uart.receiver_buffer_size == expected_buffer
     results["config"] = "PIO 13 instructions at 4 MHz -> 1 MHz carrier on GP15; UART GP0/GP1 at 115200"
+    assert music.adafruit_midi_parser is not None
+    results["library_version"] = music.adafruit_midi_parser.__version__
+
+    # --- MIDI folder boot checks -----------------------------------------
+    assert station.midi_files == list(REAL_MIDI_NAMES), station.midi_files
+    assert not station.using_fallback
+    assert station.song_index == 0
+    assert station.current_song["name"] == REAL_MIDI_NAMES[0]
+    boot_table = song_table(station.current_song)
+    assert boot_table == old_tables[REAL_MIDI_NAMES[0]], \
+        "loaded deltarune-ish.mid does not match old converter output"
+    results["midi_parse"] = [
+        {
+            "name": REAL_MIDI_NAMES[0],
+            "notes": station.current_song["note_count"],
+            "rests": station.current_song["rest_count"],
+            "entries": len(boot_table),
+            "first": boot_table[:8],
+            "matches_old": True,
+            "old_notes": sum(1 for f, _d in old_tables[REAL_MIDI_NAMES[0]] if f > 0),
+            "old_first": old_tables[REAL_MIDI_NAMES[0]][:8],
+        }
+    ]
 
     # --- 1. Music starts alone, with the DJ link cut ----------------------
     wire.connected = False
@@ -450,10 +519,11 @@ def run_simulation():
     assert transmitter.words_written > 200
     assert transmitter.underruns == 0, transmitter.underruns
     solo_bursts = decode_bursts(transmitter.timeline)
-    song1_first = [freq for freq, _dur in songs.SONGS[0]["notes"][:3]]
+    song1_first = [freq for freq, _dur in boot_table[:3]]
     got_first = [burst["freq"] for burst in solo_bursts[:3]]
     assert freqs_match(got_first, song1_first), (got_first, song1_first)
     results["solo"] = {
+        "file": REAL_MIDI_NAMES[0],
         "words": transmitter.words_written,
         "first_notes": got_first,
         "expected": song1_first,
@@ -560,20 +630,42 @@ def run_simulation():
     results["id"] = run_break("id", dj.JINGLE_ID, id_freqs, "id")
     results["id"]["line"] = lines.STATION_ID
 
-    # --- 4. "song 2": switch songs ---------------------------------------
+    # --- 4. "song 2": pick the second .mid file alphabetically -----------
     mark_switch = len(transmitter.timeline)
     console.feed("song 2\r")
-    run_until(lambda: station.song_index == 1, 3000)
+    run_until(lambda: (station.song_index == 1 and
+                       station.current_song["name"] == REAL_MIDI_NAMES[1]), 3000)
+    assert not station.using_fallback
+    assert station.midi_files[station.song_index] == REAL_MIDI_NAMES[1]
+    song2_table = song_table(station.current_song)
+    assert song2_table == old_tables[REAL_MIDI_NAMES[1]], \
+        "loaded the-world-revolving-ish.mid does not match old converter output"
+    assert station.current_song["note_count"] == 667
+    assert station.current_song["rest_count"] == 2
+    results["midi_parse"].append({
+        "name": REAL_MIDI_NAMES[1],
+        "notes": station.current_song["note_count"],
+        "rests": station.current_song["rest_count"],
+        "entries": len(song2_table),
+        "first": song2_table[:8],
+        "matches_old": True,
+        "old_notes": sum(1 for f, _d in old_tables[REAL_MIDI_NAMES[1]] if f > 0),
+        "old_first": old_tables[REAL_MIDI_NAMES[1]][:8],
+    })
     for _ in range(4500):             # 2.25 s of simulated time
         tick_both()
     assert transmitter.underruns == 0, transmitter.underruns
     switch_bursts = decode_bursts(transmitter.timeline[mark_switch:])
-    song2_first = [freq for freq, _dur in songs.SONGS[1]["notes"][:8]]
+    song2_first = [freq for freq, _dur in song2_table[:8]]
     got_song2 = [burst["freq"] for burst in switch_bursts]
     found_at = find_sequence(got_song2, song2_first)
     assert found_at >= 0, (got_song2, song2_first)
     results["song2"] = {
-        "name": songs.SONGS[1]["name"],
+        "name": station.current_song["name"],
+        "sorted_index": station.song_index + 1,
+        "notes": station.current_song["note_count"],
+        "rests": station.current_song["rest_count"],
+        "matches_old": True,
         "first_notes": got_song2[found_at:found_at + 8],
         "expected": song2_first,
     }
@@ -595,6 +687,7 @@ def run_simulation():
     assert words_added > 100, words_added
     assert carrier_words_added > 0, carrier_words_added
     assert station.mode == "music" and station.song_index == 1
+    assert station.current_song["name"] == REAL_MIDI_NAMES[1]
     assert wire.dropped > 0
     assert transmitter.underruns == 0, transmitter.underruns
     results["unplug"] = {
@@ -603,6 +696,7 @@ def run_simulation():
         "seconds": round(clock.monotonic() - time_before, 2),
         "mode": station.mode,
         "song": station.song_index + 1,
+        "file": station.current_song["name"],
     }
     wire.connected = True
 
@@ -630,7 +724,148 @@ def run_simulation():
         "jingle": auto_info["jingle"],
         "blips": len(auto_info["freqs"]),
         "resumed_song": station.song_index + 1,
+        "file": station.current_song["name"],
     }
+
+    # --- 8. MemoryError: print the file name and skip to the next .mid ---
+    old_midi_dir = music.MIDI_DIR
+    skip_dir = temp_root / "skip_midi"
+    skip_dir.mkdir()
+    shutil.copyfile(source_dir / REAL_MIDI_NAMES[0], skip_dir / "00-big.mid")
+    shutil.copyfile(source_dir / REAL_MIDI_NAMES[0], skip_dir / "01-good.mid")
+    parser_class = music.adafruit_midi_parser.MIDIParser
+    real_parse = parser_class.parse
+
+    def fake_parse(self, filename, debug=False):
+        if str(filename).endswith("00-big.mid"):
+            raise MemoryError("simulated out of RAM")
+        return real_parse(self, filename, debug)
+
+    parser_class.parse = fake_parse
+    music.MIDI_DIR = str(skip_dir)
+    skip_log = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(skip_log):
+            skip_station = music.MusicStation(music_uart, transmitter)
+    finally:
+        parser_class.parse = real_parse
+        music.MIDI_DIR = old_midi_dir
+    skip_text = skip_log.getvalue()
+    assert "00-big.mid" in skip_text, skip_text
+    assert "MemoryError" in skip_text, skip_text
+    assert "skipping" in skip_text, skip_text
+    assert not skip_station.using_fallback
+    assert skip_station.current_song["name"] == "01-good.mid"
+    assert song_table(skip_station.current_song) == old_tables[REAL_MIDI_NAMES[0]]
+    message_line = ""
+    for line in skip_text.splitlines():
+        if "00-big.mid" in line:
+            message_line = line.strip()
+    results["memory_error"] = {
+        "message": message_line,
+        "loaded_after_skip": skip_station.current_song["name"],
+    }
+
+    # --- 9. Empty /midi folder (and broken-only folder) -> songs.py ------
+    empty_dir = temp_root / "empty_midi"
+    empty_dir.mkdir()
+    music.MIDI_DIR = str(empty_dir)
+    fallback_log = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(fallback_log):
+            fallback_station = music.MusicStation(music_uart, transmitter)
+            fallback_song2_ok = fallback_station.set_song(2)
+    finally:
+        music.MIDI_DIR = old_midi_dir
+    fallback_text = fallback_log.getvalue()
+    assert fallback_station.using_fallback
+    assert fallback_song2_ok and fallback_station.song_index == 1
+    assert fallback_station.current_song["name"] == songs.SONGS[1]["name"]
+    assert list(fallback_station.current_song["notes"]) == list(songs.SONGS[1]["notes"])
+    assert "songs.py fallback" in fallback_text, fallback_text
+
+    music.MIDI_DIR = str(empty_dir)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            fallback_boot = music.MusicStation(music_uart, transmitter)
+    finally:
+        music.MIDI_DIR = old_midi_dir
+    assert fallback_boot.using_fallback
+    assert fallback_boot.song_index == 0
+    assert fallback_boot.current_song["name"] == songs.SONGS[0]["name"]
+    assert list(fallback_boot.current_song["notes"]) == list(songs.SONGS[0]["notes"])
+
+    broken_dir = temp_root / "broken_midi"
+    broken_dir.mkdir()
+    (broken_dir / "broken.mid").write_text("this is not a MIDI file", encoding="ascii")
+    music.MIDI_DIR = str(broken_dir)
+    broken_log = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(broken_log):
+            broken_station = music.MusicStation(music_uart, transmitter)
+    finally:
+        music.MIDI_DIR = old_midi_dir
+    assert broken_station.using_fallback
+    assert broken_station.current_song["name"] == songs.SONGS[0]["name"]
+    assert "broken.mid" in broken_log.getvalue()
+    results["fallback"] = {
+        "empty_folder_song": songs.SONGS[0]["name"],
+        "empty_folder_fallback": True,
+        "broken_only_folder_fallback": True,
+        "song2_fallback": songs.SONGS[1]["name"],
+        "shown_message": [line.strip() for line in fallback_text.splitlines()
+                          if "fallback" in line.lower()][:2],
+    }
+
+    # --- 10. preferred.mid boots first; song numbers stay alphabetical ---
+    pref_dir = temp_root / "pref_midi"
+    pref_dir.mkdir()
+    shutil.copyfile(source_dir / REAL_MIDI_NAMES[0], pref_dir / "a.mid")
+    shutil.copyfile(source_dir / REAL_MIDI_NAMES[1], pref_dir / "preferred.mid")
+    shutil.copyfile(source_dir / REAL_MIDI_NAMES[0], pref_dir / "z.mid")
+    music.MIDI_DIR = str(pref_dir)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            pref_station = music.MusicStation(music_uart, transmitter)
+            pref_boot_name = pref_station.current_song["name"]
+            pref_boot_index = pref_station.song_index + 1
+            pref_song2_ok = pref_station.set_song(2)
+            pref_song2_name = pref_station.current_song["name"]
+            pref_song1_ok = pref_station.set_song(1)
+            pref_song1_name = pref_station.current_song["name"]
+    finally:
+        music.MIDI_DIR = old_midi_dir
+    assert pref_station.midi_files == ["a.mid", "preferred.mid", "z.mid"], pref_station.midi_files
+    assert pref_boot_name == "preferred.mid" and pref_boot_index == 2
+    assert pref_song2_ok and pref_song2_name == "preferred.mid"
+    assert pref_song1_ok and pref_song1_name == "a.mid"
+    results["preferred"] = {
+        "boot_file": pref_boot_name,
+        "boot_index_in_sorted_list": pref_boot_index,
+        "song2_file": pref_song2_name,
+        "song1_file": pref_song1_name,
+    }
+
+    # --- 11. Parser instance is released after loading -------------------
+    created_parsers = []
+    original_parser_class = music.adafruit_midi_parser.MIDIParser
+
+    class TrackingParser(original_parser_class):
+        def __init__(self):
+            super().__init__()
+            created_parsers.append(self)
+
+    music.adafruit_midi_parser.MIDIParser = TrackingParser
+    try:
+        tracked_song = music.load_midi_file(str(midi_dir / REAL_MIDI_NAMES[0]))
+    finally:
+        music.adafruit_midi_parser.MIDIParser = original_parser_class
+    assert song_table(tracked_song) == old_tables[REAL_MIDI_NAMES[0]]
+    parser_ref = weakref.ref(created_parsers[0])
+    del created_parsers
+    gc.collect()
+    assert parser_ref() is None, "parser was still kept in memory after load"
+    results["parser_released"] = True
 
     assert transmitter.underruns == 0, transmitter.underruns
     results["final_time_s"] = round(clock.monotonic(), 2)
@@ -639,6 +874,7 @@ def run_simulation():
     results["underruns"] = transmitter.underruns
     results["uart_lines"] = [data.decode("ascii", "replace").strip()
                              for _t, sender, data in wire.log if sender == "dj"]
+    temp.cleanup()
     return results
 
 
@@ -658,14 +894,23 @@ def main():
         sys.stdin = real_stdin
         sys.stdout = real_stdout
 
-    print("UART / PIO / DMA simulation (plain Python, no hardware)")
-    print("=" * 60)
+    print("UART / PIO / DMA / MIDI-folder simulation (plain Python, no hardware)")
+    print("=" * 68)
     print("Fake PIO FIFO: 8 words (as on Pico 2 W); DMA fills it in the background.")
     print()
     print("Hardware config: " + results["config"])
+    print("Vendored library: adafruit_midi_parser " + results["library_version"])
+    print()
+    print("MIDI files parsed from the fake /midi folder, compared with tools/midi_to_notes.py:")
+    for item in results["midi_parse"]:
+        print("  %s: %d notes (+ %d rests, %d entries)" %
+              (item["name"], item["notes"], item["rests"], item["entries"]))
+        print("    parsed first notes: %s" % item["first"])
+        print("    old converter:      %s (full table match: %s)" %
+              (item["old_first"], item["matches_old"]))
     print()
     solo = results["solo"]
-    print("PASS 1  Music starts alone (DJ link cut):")
+    print("PASS 1  Music starts alone from %s (DJ link cut):" % solo["file"])
     print("        %d PIO words in %.2f s; first notes %s Hz (expected %s)" %
           (solo["words"], solo["seconds"], solo["first_notes"], solo["expected"]))
     for key, title in (("now", 'PASS 2  Typed "now": pause -> jingle -> voice -> resume'),
@@ -679,18 +924,34 @@ def main():
         print("        lead %.0f ms, jingle-to-voice pause %.0f ms, tail %.0f ms; resumed song %d" %
               (item["lead_ms"], item["pause_ms"], item["tail_ms"], item["resumed_song"]))
     item = results["song2"]
-    print("PASS 4  Typed \"song 2\": switched to %s" % item["name"])
+    print("PASS 4  Typed \"song 2\": picked sorted file #%d %s (%d notes + %d rests)" %
+          (item["sorted_index"], item["name"], item["notes"], item["rests"]))
+    print("        old converter table match: %s" % item["matches_old"])
     print("        first notes %s Hz (expected %s)" %
           (item["first_notes"], item["expected"]))
     item = results["unplug"]
     print("PASS 5  DJ unplugged (UART cut): music kept playing")
-    print("        %d more PIO words (%d carrier-on) in %.2f s; mode=%s, song=%d" %
+    print("        %d more PIO words (%d carrier-on) in %.2f s; mode=%s, song=%d (%s)" %
           (item["words_added"], item["carrier_words_added"], item["seconds"],
-           item["mode"], item["song"]))
+           item["mode"], item["song"], item["file"]))
     print("PASS 6  Bad UART lines: %s" % results["bad_lines"])
     item = results["auto"]
     print("PASS 7  Automatic DJ break: jingle %d, %d voice blips, resumed song %d" %
           (item["jingle"], item["blips"], item["resumed_song"]))
+    item = results["memory_error"]
+    print("PASS 8  MemoryError path: skipped big file, loaded %s" % item["loaded_after_skip"])
+    print("        message: %s" % item["message"])
+    item = results["fallback"]
+    print("PASS 9  Empty /midi (and broken-only /midi) -> songs.py fallback: %s" %
+          item["empty_folder_song"])
+    print("        fallback song 2: %s; broken.mid was logged and skipped" %
+          item["song2_fallback"])
+    item = results["preferred"]
+    print("PASS 10 preferred.mid boots first (sorted #%d: %s); \"song 1\"=%s, \"song 2\"=%s" %
+          (item["boot_index_in_sorted_list"], item["boot_file"],
+           item["song1_file"], item["song2_file"]))
+    print("PASS 11 Parser instance released after load (weakref gone): %s" %
+          results["parser_released"])
     print()
     print("UART lines sent by the DJ Pico:")
     for line in results["uart_lines"]:
@@ -701,8 +962,9 @@ def main():
            results["dma_buffers"], results["underruns"]))
     print("ALL SIMULATION CHECKS PASSED")
     print()
-    print("Note: this checks logic and the UART protocol only. It does not")
-    print("test real radio waves, real audio, or real Pico hardware.")
+    print("Note: this checks logic, the MIDI parser path, and the UART protocol only.")
+    print("It does not test real radio waves, real audio, or real Pico hardware,")
+    print("and it does not measure the RAM use of the parser on a Pico 2 W.")
     return 0
 
 
