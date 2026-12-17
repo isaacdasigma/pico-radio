@@ -1,8 +1,15 @@
 """K-ISAAC 1000 AM - music Pico (AM transmitter).
 
-Copy this file (as code.py), songs.py, and nothing else to the music Pico.
-The radio signal comes out of GP15 (physical pin 20). Attach a 20 to 40 cm
-plain jumper wire there as the antenna. No extra libraries are needed.
+Copy this file (as code.py), songs.py, lib/adafruit_midi_parser.py, and your
+.mid files (in a midi folder) to the music Pico. The radio signal comes out
+of GP15 (physical pin 20). Attach a 20 to 40 cm plain jumper wire there as
+the antenna. The DJ Pico needs no library.
+
+At boot this file lists the .mid files in /midi in sorted order, picks the
+first one (or preferred.mid if it exists), parses it once with
+adafruit_midi_parser, and copies only compact note arrays into RAM. The
+parser and its events are deleted and gc.collect() runs before playback.
+songs.py is a fallback used only when /midi has no readable .mid file.
 
 The carrier is made by a PIO state machine. Each 32-bit word sent to the PIO
 is (number_of_carrier_cycles << 1) | carrier_on. One carrier cycle is one
@@ -17,6 +24,8 @@ and the UART is checked often.
 """
 
 import array
+import gc
+import os
 import time
 
 import board
@@ -25,6 +34,11 @@ import rp2pio
 import supervisor
 
 import songs
+
+try:
+    import adafruit_midi_parser
+except ImportError:
+    adafruit_midi_parser = None       # fall back to songs.py if /lib is missing
 
 # ---------------------------------------------------------------------------
 # CARRIER FREQUENCY
@@ -62,6 +76,13 @@ CHUNK_MAX_US = 40000            # aim for <= 40 ms per buffer (fast break start)
 MAX_QUIET_WORD_US = 30000       # split long rests so commands are read quickly
 RX_LINE_MAX = 320
 RX_TIMEOUT_S = 1.5              # drop a half-received line if the DJ is unplugged
+
+# MIDI files on the CIRCUITPY drive. Files are played in sorted name order.
+MIDI_DIR = "/midi"
+MIDI_EXTENSION = ".mid"
+PREFERRED_MIDI = "preferred.mid"  # optional: start with this file at boot
+DRUM_CHANNEL = 9                # MIDI channel 10 (zero-based 9) is drums
+REST_GAP_MS = 250.0             # gaps longer than this become (0, rest_ms) rests
 
 # Protocol limits. These match dj_pico/code.py.
 MAX_BLIPS = 48
@@ -153,21 +174,49 @@ def create_transmitter():
     )
 
 
-def song_events(notes):
-    """Turn (frequency_hz, duration_ms) notes into sound events.
+def song_note_count(song):
+    """Number of sounding notes in a song dict (MIDI file or songs.py)."""
+    if "note_count" in song:
+        return song["note_count"]
+    count = 0
+    for note in song["notes"]:
+        if note[0] > 0:
+            count += 1
+    return count
 
-    A note with frequency 0 is a rest. Inside every note slot the player adds
-    a small quiet gap and a soft attack/release.
+
+class SongEvents:
+    """Reusable iterable of sound events for one song.
+
+    A MIDI song stores compact arrays (freqs, durations); a songs.py fallback
+    stores (freq, duration_ms) tuples. The player never builds a big event
+    list for a MIDI file.
     """
-    events = []
-    for note in notes:
-        freq, duration_ms = note[0], note[1]
-        if freq > 0:
-            events.append((freq, duration_ms, NOTE_GAP_MS, NOTE_ENV_MS))
+
+    def __init__(self, song):
+        self.song = song
+
+    def __iter__(self):
+        song = self.song
+        freqs = song.get("freqs")
+        if freqs is not None:
+            durations = song["durations"]
+            for index in range(len(freqs)):
+                freq = freqs[index]
+                duration_ms = durations[index]
+                if freq > 0:
+                    yield (freq, duration_ms, NOTE_GAP_MS, NOTE_ENV_MS)
+                else:
+                    yield (0, duration_ms, 0, 0)
         else:
-            events.append((0, duration_ms, 0, 0))
-    events.append((0, SONG_LOOP_GAP_MS, 0, 0))
-    return events
+            for note in song["notes"]:
+                freq = note[0]
+                duration_ms = note[1]
+                if freq > 0:
+                    yield (freq, duration_ms, NOTE_GAP_MS, NOTE_ENV_MS)
+                else:
+                    yield (0, duration_ms, 0, 0)
+        yield (0, SONG_LOOP_GAP_MS, 0, 0)
 
 
 def break_events(jingle_id, blip_ms, freqs):
@@ -316,6 +365,296 @@ def tone_chunks(events, loop=False):
             return
 
 
+def _filename_only(path):
+    pos = path.rfind("/")
+    if pos >= 0:
+        return path[pos + 1:]
+    return path
+
+
+def list_midi_files(midi_dir):
+    """Return sorted .mid file names in midi_dir, or [] if missing."""
+    try:
+        entries = os.listdir(midi_dir)
+    except Exception:
+        return []
+    files = []
+    for entry in entries:
+        if entry.lower().endswith(MIDI_EXTENSION):
+            files.append(entry)
+    files.sort()
+    return files
+
+
+def _scan_track_name(data):
+    """Read the track name meta event from one MTrk chunk, if present."""
+    pos = 0
+    end = len(data)
+    status = 0
+    while pos < end:
+        # Skip the delta time (variable-length quantity, 1 to 4 bytes).
+        for _ in range(4):
+            if pos >= end:
+                return ""
+            byte = data[pos]
+            pos += 1
+            if not (byte & 0x80):
+                break
+        if pos >= end:
+            return ""
+        if data[pos] & 0x80:
+            status = data[pos]
+            pos += 1
+        if status == 0xFF:
+            if pos >= end:
+                return ""
+            meta = data[pos]
+            pos += 1
+            length = 0
+            for _ in range(4):
+                if pos >= end:
+                    return ""
+                byte = data[pos]
+                pos += 1
+                length = (length << 7) | (byte & 0x7F)
+                if not (byte & 0x80):
+                    break
+            if meta == 0x03:                 # track name
+                try:
+                    return bytes(data[pos:pos + length]).decode("utf-8", "replace").strip("\x00 ")
+                except Exception:
+                    return ""
+            pos += length
+            if meta == 0x2F:                 # end of track
+                return ""
+        elif status == 0xF0 or status == 0xF7:   # SysEx
+            length = 0
+            for _ in range(4):
+                if pos >= end:
+                    return ""
+                byte = data[pos]
+                pos += 1
+                length = (length << 7) | (byte & 0x7F)
+                if not (byte & 0x80):
+                    break
+            pos += length
+        else:
+            kind = status & 0xF0
+            if kind == 0xC0 or kind == 0xD0:     # one data byte
+                pos += 1
+            else:
+                pos += 2
+    return ""
+
+
+def _read_track_names(path):
+    """Read track names with very little RAM (the parser does not keep them)."""
+    names = []
+    try:
+        with open(path, "rb") as file:
+            header = file.read(14)
+            if len(header) < 14 or header[:4] != b"MThd":
+                return names
+            header_len = ((header[4] << 24) | (header[5] << 16) |
+                          (header[6] << 8) | header[7])
+            num_tracks = (header[10] << 8) | header[11]
+            extra = header_len - 6
+            while extra > 0:
+                chunk = file.read(64 if extra > 64 else extra)
+                if not chunk:
+                    return names
+                extra -= len(chunk)
+            for _ in range(num_tracks):
+                chunk_header = file.read(8)
+                if len(chunk_header) < 8 or chunk_header[:4] != b"MTrk":
+                    break
+                length = ((chunk_header[4] << 24) | (chunk_header[5] << 16) |
+                          (chunk_header[6] << 8) | chunk_header[7])
+                # Track names normally come first. Read a small prefix only.
+                take = 4096 if length > 4096 else length
+                data = file.read(take)
+                names.append(_scan_track_name(data))
+                del data
+                left = length - take
+                while left > 0:
+                    dump = file.read(1024 if left > 1024 else left)
+                    if not dump:
+                        break
+                    left -= len(dump)
+    except Exception:
+        return names
+    return names
+
+
+def _is_memory_error(error):
+    if isinstance(error, MemoryError):
+        return True
+    cause = getattr(error, "__cause__", None)
+    if isinstance(cause, MemoryError):
+        return True
+    text = str(error).lower()
+    return ("memoryerror" in text or "memory allocation" in text or
+            "out of memory" in text)
+
+
+def _extract_midi_song(events, ticks_per_beat, track_names, path):
+    """Copy one lead track into compact arrays, ignoring drums channel 10."""
+    if ticks_per_beat <= 0:
+        raise ValueError("bad ticks per beat")
+
+    # Count note-on events per track, skipping drums (MIDI channel 10).
+    counts = {}
+    for event in events:
+        if event["type"] == "note_on" and event["channel"] != DRUM_CHANNEL:
+            track = event["track"]
+            counts[track] = counts.get(track, 0) + 1
+    if not counts:
+        raise ValueError("no melody notes")
+
+    # Prefer a track named lead/melody; otherwise use the busiest track.
+    lead_tracks = []
+    for track in counts:
+        if track < len(track_names):
+            low = track_names[track].lower()
+            if "lead" in low or "melody" in low:
+                lead_tracks.append(track)
+    pool = lead_tracks if lead_tracks else list(counts.keys())
+    target = pool[0]
+    for track in pool[1:]:
+        if counts[track] > counts[target]:
+            target = track
+        elif counts[track] == counts[target] and track < target:
+            target = track
+
+    # Pair note-on and note-off events on the selected track.
+    open_notes = {}
+    notes = []
+    order = 0
+    for event in events:
+        kind = event["type"]
+        if kind != "note_on" and kind != "note_off":
+            continue
+        if event["track"] != target or event["channel"] == DRUM_CHANNEL:
+            continue
+        key = (event["channel"], event["note"])
+        if kind == "note_on":
+            stack = open_notes.get(key)
+            if stack is None:
+                open_notes[key] = [event["absolute"]]
+            else:
+                stack.append(event["absolute"])
+        else:
+            stack = open_notes.get(key)
+            if stack:
+                start_tick = stack.pop(0)
+                notes.append((start_tick, event["absolute"], event["note"], order))
+                order += 1
+    if not notes:
+        raise ValueError("no notes on lead track")
+
+    # The Pico plays one tone at a time: keep the highest note per start tick.
+    notes.sort(key=lambda item: (item[0], item[3]))
+    by_start = {}
+    for start_tick, end_tick, pitch, note_order in notes:
+        old = by_start.get(start_tick)
+        if old is None or pitch > old[2]:
+            by_start[start_tick] = (start_tick, end_tick, pitch, note_order)
+    selected = [by_start[tick] for tick in sorted(by_start)]
+
+    # Tempo changes can appear on any track; the parser sorted events by time.
+    tempo_events = []
+    for event in events:
+        if event["type"] == "tempo":
+            tempo_events.append((event["absolute"], event["tempo"]))
+
+    def tick_to_us(tick):
+        total = 0.0
+        last_tick = 0
+        tempo = 500000
+        for change_tick, new_tempo in tempo_events:
+            if change_tick >= tick:
+                break
+            total += (change_tick - last_tick) * tempo / ticks_per_beat
+            last_tick = change_tick
+            tempo = new_tempo
+        total += (tick - last_tick) * tempo / ticks_per_beat
+        return total
+
+    freqs = array.array('H')
+    durations = array.array('I')
+    note_count = 0
+    for index in range(len(selected)):
+        start_tick, end_tick, pitch, _note_order = selected[index]
+        start_ms = tick_to_us(start_tick) / 1000.0
+        end_ms = tick_to_us(end_tick) / 1000.0
+        actual_ms = int(round(end_ms - start_ms))
+        if actual_ms < 1:
+            actual_ms = 1
+        freq = int(round(440.0 * (2.0 ** ((pitch - 69) / 12.0))))
+
+        if index + 1 < len(selected):
+            next_start_ms = tick_to_us(selected[index + 1][0]) / 1000.0
+            gap_ms = next_start_ms - end_ms
+            if gap_ms > REST_GAP_MS:
+                freqs.append(freq)
+                durations.append(actual_ms)
+                note_count += 1
+                rest_ms = int(round(gap_ms))
+                if rest_ms < 1:
+                    rest_ms = 1
+                freqs.append(0)
+                durations.append(rest_ms)
+            else:
+                slot_ms = int(round(next_start_ms - start_ms))
+                if slot_ms < 1:
+                    slot_ms = 1
+                freqs.append(freq)
+                durations.append(slot_ms)
+                note_count += 1
+        else:
+            freqs.append(freq)
+            durations.append(actual_ms)
+            note_count += 1
+    if note_count == 0:
+        raise ValueError("no playable notes")
+
+    return {
+        "name": _filename_only(path),
+        "freqs": freqs,
+        "durations": durations,
+        "note_count": note_count,
+        "rest_count": len(freqs) - note_count,
+    }
+
+
+def load_midi_file(path):
+    """Parse one .mid file once and return compact note arrays.
+
+    The parser and its list of event dicts are deleted before this returns,
+    so the large parse data is not kept in RAM while the song plays.
+    """
+    if adafruit_midi_parser is None:
+        raise ImportError("adafruit_midi_parser is not in /lib")
+    track_names = _read_track_names(path)
+    parser = None
+    try:
+        parser = adafruit_midi_parser.MIDIParser()
+        parser.parse(path)
+        if not parser.parsed:
+            raise ValueError("parser found no MIDI events")
+        return _extract_midi_song(
+            parser.events, parser.ticks_per_beat, track_names, path)
+    finally:
+        if parser is not None:
+            try:
+                parser.clear()
+            except Exception:
+                pass
+        del parser
+        del track_names
+        gc.collect()
+
+
 def parse_song(line):
     """Return a song number from 'SONG 2', or None if the line is not valid."""
     parts = line.split()
@@ -380,7 +719,7 @@ class ChunkStream:
 
 
 class MusicStation:
-    """Plays songs and inserts station breaks when the DJ asks."""
+    """Plays .mid files from /midi and inserts station breaks when asked."""
 
     def __init__(self, uart, transmitter):
         self.uart = uart
@@ -393,46 +732,130 @@ class MusicStation:
         self.breaks_played = 0
         self.dma_buffer = None          # buffer the DMA is reading (keep it alive)
 
+        self.midi_files = list_midi_files(MIDI_DIR)
+        self.using_fallback = False
+        self.current_song = None
+
         self._rx = bytearray()
         self._rx_overflow = False
         self._rx_last = 0.0
 
-        self.set_song(DEFAULT_SONG, announce=False)
+        self._start_first_song()
         self._log_ready()
 
+    def song_count(self):
+        if self.using_fallback:
+            return len(songs.SONGS)
+        return len(self.midi_files)
+
+    def _start_first_song(self):
+        if self.midi_files:
+            log("[music] midi folder: %d file(s): %s" %
+                (len(self.midi_files), ", ".join(self.midi_files)))
+        else:
+            log("[music] midi folder empty or missing (%s)" % MIDI_DIR)
+
+        if self.midi_files and adafruit_midi_parser is not None:
+            start = 0
+            for index in range(len(self.midi_files)):
+                if self.midi_files[index].lower() == PREFERRED_MIDI:
+                    start = index
+                    break
+            if self.midi_files[start].lower() == PREFERRED_MIDI:
+                log("[music] preferred.mid found; starting with it")
+            if self._switch_to_midi(start, announce=False):
+                return
+            log("[music] no readable .mid file; using songs.py fallback")
+        elif self.midi_files:
+            log("[music] adafruit_midi_parser is missing from /lib; using songs.py fallback")
+        else:
+            log("[music] using songs.py fallback")
+        self._switch_to_fallback(DEFAULT_SONG - 1, announce=False)
+
     def _log_ready(self):
-        song = songs.SONGS[self.song_index]
-        note_count = 0
-        for freq, _duration in song["notes"]:
-            if freq > 0:
-                note_count += 1
+        song = self.current_song
         log("[music] K-ISAAC music Pico ready")
         log("[music] antenna GP15 (pin 20), carrier %d Hz, UART %d baud" %
             (CARRIER_HZ, UART_BAUDRATE))
-        log("[music] playing song %d: %s (%d notes)" %
-            (self.song_index + 1, song["name"], note_count))
+        if self.using_fallback:
+            log("[music] playing song %d: %s (%d notes, songs.py fallback)" %
+                (self.song_index + 1, song["name"], song_note_count(song)))
+        else:
+            log("[music] playing song %d: %s (%d notes)" %
+                (self.song_index + 1, song["name"], song["note_count"]))
 
     def _new_music_stream(self):
-        song = songs.SONGS[self.song_index]
-        events = song_events(song["notes"])
+        events = SongEvents(self.current_song)
         self.music_stream = ChunkStream(tone_chunks(events, loop=True))
 
-    def set_song(self, number, announce=True):
-        """Switch songs. The new song starts at its first note."""
-        if number < 1 or number > len(songs.SONGS):
-            log("[music] song %d does not exist; ignored" % number)
+    def _switch_to_fallback(self, index, announce=True):
+        if index < 0 or index >= len(songs.SONGS):
+            log("[music] fallback song %d does not exist; ignored" % (index + 1))
             return False
-        self.song_index = number - 1
+        self.using_fallback = True
+        self.song_index = index
+        self.current_song = songs.SONGS[index]
         self._new_music_stream()
         if announce:
-            song = songs.SONGS[self.song_index]
-            note_count = 0
-            for freq, _duration in song["notes"]:
-                if freq > 0:
-                    note_count += 1
-            log("[music] song %d: %s (%d notes)" %
-                (number, song["name"], note_count))
+            log("[music] song %d: %s (%d notes, songs.py fallback)" %
+                (index + 1, self.current_song["name"],
+                 song_note_count(self.current_song)))
         return True
+
+    def _try_midi_index(self, index, announce=True):
+        name = self.midi_files[index]
+        path = MIDI_DIR
+        if not path.endswith("/"):
+            path += "/"
+        path += name
+        try:
+            song = load_midi_file(path)
+        except MemoryError:
+            log("[music] %s is too big to parse (MemoryError); skipping to next .mid" % name)
+            gc.collect()
+            return False
+        except Exception as error:
+            if _is_memory_error(error):
+                log("[music] %s is too big to parse (MemoryError); skipping to next .mid" % name)
+            else:
+                log("[music] could not load %s: %s; skipping to next .mid" %
+                    (name, error))
+            gc.collect()
+            return False
+        self.using_fallback = False
+        self.song_index = index
+        self.current_song = song
+        self._new_music_stream()
+        if announce:
+            log("[music] song %d: %s (%d notes)" %
+                (index + 1, song["name"], song["note_count"]))
+        return True
+
+    def _switch_to_midi(self, start_index, announce=True):
+        count = len(self.midi_files)
+        if count == 0:
+            return False
+        start_index = start_index % count
+        for offset in range(count):
+            index = (start_index + offset) % count
+            if self._try_midi_index(index, announce):
+                return True
+        return False
+
+    def set_song(self, number, announce=True):
+        """Switch to song number (1-based) in the current playlist."""
+        if self.using_fallback:
+            return self._switch_to_fallback(number - 1, announce)
+        if len(self.midi_files) == 0:
+            return False
+        if number < 1 or number > len(self.midi_files):
+            log("[music] song %d does not exist (only %d .mid file(s)); ignored" %
+                (number, len(self.midi_files)))
+            return False
+        if self._switch_to_midi(number - 1, announce):
+            return True
+        log("[music] no readable .mid file for song %d; keeping current music" % number)
+        return False
 
     def start_break(self, jingle_id, blip_ms, freqs):
         """Pause the music and start a jingle + robot voice + resume."""
@@ -539,9 +962,8 @@ class MusicStation:
                     self.mode = "music"
                     self.break_stream = None
                     self.break_info = None
-                    song = songs.SONGS[self.song_index]
                     log("[music] break done; back to song %d: %s" %
-                        (self.song_index + 1, song["name"]))
+                        (self.song_index + 1, self.current_song["name"]))
 
             if not started and self.mode == "music":
                 buf = self.music_stream.take()
