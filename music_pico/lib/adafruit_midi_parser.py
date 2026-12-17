@@ -89,7 +89,7 @@ class MIDIParser:
     @property
     def ticks_per_beat(self) -> int:
         """
-        Number of ticks per beat (time division) from the MIDI file.
+        Number of ticks per quarter note (time division) from the MIDI file.
         """
         return self._ticks_per_beat
 
@@ -616,7 +616,7 @@ class MIDIPlayer:
         """
         Called when a tempo change event is processed.
 
-        Override this method in a subclass to handle tempo change events.
+        Override this method in a subclass to handle tempo changes.
 
         :param int tempo: New tempo in microseconds per quarter note
         """
