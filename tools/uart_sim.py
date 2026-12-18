@@ -6,8 +6,8 @@ dj_pico/code.py, replaces CircuitPython modules with small fakes, and runs
 both stations against a virtual clock, a virtual UART wire, and a fake PIO
 state machine with an 8-word TX FIFO fed by DMA (background_write).
 
-It also loads the vendored music_pico/lib/adafruit_midi_parser.py and reads
-the two real MIDI files in downloads/ through a temporary /midi folder.
+The MIDI parser is built into music_pico/code.py, so no /lib folder is used.
+It reads the two real MIDI files in downloads/ through a temporary /midi folder.
 
 It checks:
   1. The music Pico lists /midi/*.mid in sorted order, parses the first file
@@ -21,9 +21,8 @@ It checks:
   7. An automatic DJ break works.
   8. Parsed notes for both real .mid files match tools/midi_to_notes.py.
   9. A fake MemoryError in one .mid prints its name, skips to the next .mid.
- 10. An empty /midi folder, a bad-only /midi folder, and a missing parser
-     library stay idle with a clear message; a .mid added later starts
-     without a reset.
+ 10. An empty /midi folder and a bad-only /midi folder stay idle with a clear
+     message; a .mid added later starts without a reset.
  11. preferred.mid is picked at boot; song 1/2 still use sorted order.
  12. The PIO FIFO never runs dry, and the parser is released after loading.
 
@@ -50,7 +49,6 @@ MUSIC_DIR = ROOT / "music_pico"
 DJ_DIR = ROOT / "dj_pico"
 sys.path.insert(0, str(MUSIC_DIR))
 sys.path.insert(0, str(DJ_DIR))
-sys.path.insert(0, str(MUSIC_DIR / "lib"))   # vendored adafruit_midi_parser.py
 
 REAL_MIDI_NAMES = ("deltarune-ish.mid", "the-world-revolving-ish.mid")
 
@@ -493,8 +491,9 @@ def run_simulation():
         assert uart.baudrate == 115200 and uart.timeout == 0
         assert uart.receiver_buffer_size == expected_buffer
     results["config"] = "PIO 13 instructions at 4 MHz -> 1 MHz carrier on GP15; UART GP0/GP1 at 115200"
-    assert music.adafruit_midi_parser is not None
-    results["library_version"] = music.adafruit_midi_parser.__version__
+    assert music.MIDIParser is not None
+    assert "adafruit_midi_parser" not in sys.modules
+    results["library_version"] = music.__version__
 
     # --- MIDI folder boot checks -----------------------------------------
     assert station.midi_files == list(REAL_MIDI_NAMES), station.midi_files
@@ -738,7 +737,7 @@ def run_simulation():
     skip_dir.mkdir()
     shutil.copyfile(source_dir / REAL_MIDI_NAMES[0], skip_dir / "00-big.mid")
     shutil.copyfile(source_dir / REAL_MIDI_NAMES[0], skip_dir / "01-good.mid")
-    parser_class = music.adafruit_midi_parser.MIDIParser
+    parser_class = music.MIDIParser
     real_parse = parser_class.parse
 
     def fake_parse(self, filename, debug=False):
@@ -839,41 +838,6 @@ def run_simulation():
     finally:
         music.MIDI_DIR = old_midi_dir
 
-    # Missing parser library: stay idle with a message, then recover when the
-    # library becomes importable again (no reset).
-    lib_dir = temp_root / "lib_midi"
-    lib_dir.mkdir()
-    shutil.copyfile(source_dir / REAL_MIDI_NAMES[0], lib_dir / REAL_MIDI_NAMES[0])
-    saved_parser_module = sys.modules.get("adafruit_midi_parser")
-    original_parser_module = music.adafruit_midi_parser
-    music.MIDI_DIR = str(lib_dir)
-    music.adafruit_midi_parser = None
-    sys.modules["adafruit_midi_parser"] = None
-    lib_log = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(lib_log):
-            lib_station = music.MusicStation(music_uart, music.create_transmitter())
-            lib_song_ignored = lib_station.set_song(2)
-        lib_text = lib_log.getvalue()
-        assert lib_station.current_song is None
-        assert not lib_song_ignored
-        assert "adafruit_midi_parser is missing from /lib" in lib_text, lib_text
-    finally:
-        sys.modules["adafruit_midi_parser"] = saved_parser_module
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            for _ in range(3000):
-                clock.advance_us(TICK_US)
-                lib_station.step()
-                if lib_station.current_song is not None:
-                    break
-        assert lib_station.current_song is not None
-        assert lib_station.current_song["name"] == REAL_MIDI_NAMES[0]
-        assert music.adafruit_midi_parser is saved_parser_module
-    finally:
-        music.adafruit_midi_parser = original_parser_module
-        music.MIDI_DIR = old_midi_dir
-
     results["idle"] = {
         "empty_message": [line.strip() for line in idle_text.splitlines()
                           if "no .mid files" in line][:1],
@@ -881,9 +845,6 @@ def run_simulation():
         "broken_message": [line.strip() for line in broken_text.splitlines()
                            if "broken.mid" in line][:1],
         "broken_plus_good": broken_station.current_song["name"],
-        "missing_library_message": [line.strip() for line in lib_text.splitlines()
-                                    if "missing from /lib" in line][:1],
-        "library_recovered_without_reset": lib_station.current_song["name"],
     }
 
     # --- 10. preferred.mid boots first; song numbers stay alphabetical ---
@@ -917,18 +878,18 @@ def run_simulation():
 
     # --- 11. Parser instance is released after loading -------------------
     created_parsers = []
-    original_parser_class = music.adafruit_midi_parser.MIDIParser
+    original_parser_class = music.MIDIParser
 
     class TrackingParser(original_parser_class):
         def __init__(self):
             super().__init__()
             created_parsers.append(self)
 
-    music.adafruit_midi_parser.MIDIParser = TrackingParser
+    music.MIDIParser = TrackingParser
     try:
         tracked_song = music.load_midi_file(str(midi_dir / REAL_MIDI_NAMES[0]))
     finally:
-        music.adafruit_midi_parser.MIDIParser = original_parser_class
+        music.MIDIParser = original_parser_class
     assert song_table(tracked_song) == old_tables[REAL_MIDI_NAMES[0]]
     parser_ref = weakref.ref(created_parsers[0])
     del created_parsers
@@ -1018,9 +979,6 @@ def main():
     print("        bad-only /midi logged %s; then loaded %s" %
           (item["broken_message"][0] if item["broken_message"] else "",
            item["broken_plus_good"]))
-    print("        missing library logged %s; then loaded %s" %
-          (item["missing_library_message"][0] if item["missing_library_message"] else "",
-           item["library_recovered_without_reset"]))
     item = results["preferred"]
     print("PASS 10 preferred.mid boots first (sorted #%d: %s); \"song 1\"=%s, \"song 2\"=%s" %
           (item["boot_index_in_sorted_list"], item["boot_file"],
