@@ -12,52 +12,48 @@ Raspberry Pi Pico 2 W boards.
   current `.mid`.
 - The old AM radio on the desk hears the music and the DJ.
 
-The Music Pico uses the Adafruit library `adafruit_midi_parser` to read `.mid`
-files directly from flash. No computer conversion is needed. The DJ Pico needs
-no extra library.
+The Adafruit MIDI parser is built into `music_pico/code.py`, so the Music Pico
+reads `.mid` files directly from flash. No extra library file and no computer
+conversion are needed. The DJ Pico needs no extra library.
 
 ## The quick path: copy files, drop in `.mid` files
 
-1. Drag the folder `music_pico/lib` to the Music Pico's `CIRCUITPY` drive, so
-   the file lands at `/lib/adafruit_midi_parser.py`.
-2. Copy `music_pico/code.py` to `CIRCUITPY/code.py` on the Music Pico.
-3. Make a folder `midi` at the top of the Music Pico's drive: `CIRCUITPY/midi`.
-4. Put your `.mid` files inside `CIRCUITPY/midi`.
-5. Optional: to start with one particular tune, also copy that tune to
+1. Copy the whole `music_pico/code.py` into `CIRCUITPY/code.py` on the Music
+   Pico. You can paste the file contents directly into a blank `code.py`.
+2. Make a folder `midi` at the top of the Music Pico's drive: `CIRCUITPY/midi`.
+3. Put your `.mid` files inside `CIRCUITPY/midi`.
+4. Optional: to start with one particular tune, also copy that tune to
    `CIRCUITPY/midi/preferred.mid`. At boot the Music Pico picks
    `preferred.mid` if it exists; otherwise it picks the first `.mid` in
    sorted name order. `song 1` and `song 2` still mean the 1st and 2nd `.mid`
    in sorted name order.
-6. On the DJ Pico, copy `dj_pico/code.py` to `CIRCUITPY/code.py` and
+5. On the DJ Pico, copy `dj_pico/code.py` to `CIRCUITPY/code.py` and
    `dj_pico/lines.py` to `CIRCUITPY/lines.py`. Do not copy anything to `/lib`
-   on the DJ Pico.
+   on either Pico.
 
 ## What goes on which Pico
 
 | Pico | Source in this repo | Destination on `CIRCUITPY` |
 | --- | --- | --- |
-| **Music Pico** | `music_pico/lib` (folder) | `lib/` (creates `/lib/adafruit_midi_parser.py`) |
-| **Music Pico** | `music_pico/code.py` | `code.py` |
+| **Music Pico** | `music_pico/code.py` (parser built in) | `code.py` |
 | **Music Pico** | your own `.mid` files | `midi/` (create this folder) |
 | **Music Pico** | optional `preferred.mid` | `midi/preferred.mid` |
 | **DJ Pico** | `dj_pico/code.py` | `code.py` |
 | **DJ Pico** | `dj_pico/lines.py` | `lines.py` |
 
-- **The library is needed on the Music Pico only.** The DJ Pico needs no
-  library and no `/lib` folder.
+- **No `/lib` folder is needed on either Pico.** The MIDI parser is built
+  into `music_pico/code.py`. The DJ Pico needs no library.
 - The Music Pico starts playing the first `.mid` (or `preferred.mid`) as soon
   as it gets power. It does not wait for the DJ Pico.
 - The Music Pico prints boot messages, the sorted `.mid` list, and error
   messages over USB serial only when its USB port is connected to a computer.
   In normal use it runs without USB and skips printing.
-- **The Music Pico needs only three things:** `/code.py`,
-  `/lib/adafruit_midi_parser.py`, and `/midi/*.mid`. It does not need
-  `songs.py` or any other file.
-- If `/midi` is missing or empty, or no `.mid` file can be read, or the
-  parser library is missing, the Music Pico prints a clear message over USB
-  serial and stays running idle. While idle it checks `/midi` again about
-  once per second, so a `.mid` file added later starts playing without a
-  reset.
+- **The Music Pico needs only two things:** `/code.py` and `/midi/*.mid`.
+  It does not need `/lib`, `songs.py`, or any other file.
+- If `/midi` is missing or empty, or no `.mid` file can be read, the Music
+  Pico prints a clear message over USB serial and stays running idle. While
+  idle it checks `/midi` again about once per second, so a `.mid` file added
+  later starts playing without a reset.
 
 > **Plug the USB cable into the DJ Pico during normal use.** The DJ Pico needs
 > USB for the serial console (status messages and typed commands). Its `VBUS`
@@ -107,10 +103,9 @@ Do one Pico at a time.
 2. **Music Pico:** connect it to the computer by USB (the jumper to the DJ Pico
    is not connected yet). In Thonny, choose the CircuitPython interpreter and
    the port for this Pico.
-   - Copy `music_pico/code.py` to `CIRCUITPY/code.py` (replace the old one).
-   - Copy the folder `music_pico/lib` to the top of `CIRCUITPY`, so
-     `CIRCUITPY/lib/adafruit_midi_parser.py` exists. You can also make a `lib`
-     folder and copy the file into it.
+   - Copy the whole `music_pico/code.py` into `CIRCUITPY/code.py` (replace the
+     old one). You can paste the file contents into a blank `code.py`. The
+     MIDI parser is already inside it, so no `lib` folder is needed.
    - Make a folder named `midi` at the top of `CIRCUITPY`, then copy your
      `.mid` files into it. For a boot pick, copy one file there as
      `preferred.mid`.
@@ -163,7 +158,7 @@ example `a.mid`, `b.mid`, `c.mid`).
 
 For each file the Music Pico:
 
-1. Reads the `.mid` once with `adafruit_midi_parser`.
+1. Reads the `.mid` once with the built-in Adafruit MIDI parser code.
 2. Picks one melody track. It ignores **drums (MIDI channel 10)**. It looks
    for a track whose name has `lead` or `melody` in it and uses the busiest
    such track; if no track has that name, it uses the non-drum track with the
@@ -179,15 +174,13 @@ For each file the Music Pico:
    `gc.collect()`. The parser and events are **not** kept while the song plays.
 7. Plays the compact arrays through the same DMA/PIO AM engine as before.
 
-The Music Pico has no built-in songs and no `songs.py`. It needs only
-`/midi/*.mid`. If `/midi` is missing or empty, it stays idle and prints
-`[music] no .mid files in /midi; waiting for a .mid file` over USB serial.
-If `/midi` has files but none can be read, it prints each failure and then
-`[music] no readable .mid files in /midi; waiting for a readable .mid file`.
-If `adafruit_midi_parser` is missing from `/lib`, it prints
-`[music] adafruit_midi_parser is missing from /lib; waiting for the library`
-and stays idle. In all these cases it keeps checking about once per second,
-so adding a `.mid` file (or the library) later works without a reset.
+The Music Pico has no built-in songs, no `songs.py`, and no `/lib` file. It
+needs only `/code.py` and `/midi/*.mid`. If `/midi` is missing or empty, it
+stays idle and prints `[music] no .mid files in /midi; waiting for a .mid
+file` over USB serial. If `/midi` has files but none can be read, it prints
+each failure and then `[music] no readable .mid files in /midi; waiting for a
+readable .mid file`. In both cases it keeps checking about once per second,
+so adding a `.mid` file later works without a reset.
 
 ### If a `.mid` file is too big or bad
 
@@ -259,8 +252,9 @@ No microphone, speaker, or extra board is needed on the DJ Pico.
 
 ## The Adafruit MIDI parser library
 
-`music_pico/lib/adafruit_midi_parser.py` is an **unmodified copy** of
-Adafruit's library, version **1.3.0**.
+Adafruit's MIDI parser library, version **1.3.0**, is built into
+`music_pico/code.py`. `music_pico/lib/adafruit_midi_parser.py` stays in the
+repo as the unmodified source copy. You do not copy it to the Pico.
 
 - **Library version:** `1.3.0` (`__version__ = "1.3.0"` in the file).
 - **Bundle version:** Adafruit CircuitPython Library Bundle release
@@ -279,11 +273,11 @@ Adafruit's library, version **1.3.0**.
   - Docs: https://docs.circuitpython.org/projects/midi_parser/en/latest/
   - Repo: https://github.com/adafruit/Adafruit_CircuitPython_MIDI_Parser
   - Bundle: https://github.com/adafruit/Adafruit_CircuitPython_Bundle/releases/tag/20261217
-- **Where it goes:** copy `music_pico/lib` to the **Music Pico's** `lib`
-  folder (`CIRCUITPY/lib/adafruit_midi_parser.py`). The DJ Pico needs no
-  library.
+- **Where it goes:** it is already inside `music_pico/code.py`. Paste that
+  file into `CIRCUITPY/code.py`. You do not need to make a `/lib` folder. The
+  DJ Pico needs no library.
 
-The library file keeps its original license header:
+The embedded library code keeps its original license header:
 
 ```
 # SPDX-FileCopyrightText: Copyright (c) 2025 Liz Clark for Adafruit Industries
@@ -317,8 +311,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-I did not change the library file. Do not edit `/lib/adafruit_midi_parser.py`
-on the board unless you mean to fork it.
+I did not change the library code. Do not edit the embedded parser section
+in `music_pico/code.py` unless you mean to fork it.
 
 ## Offline converter: `tools/midi_to_notes.py`
 
@@ -443,9 +437,9 @@ for that kind of tiny broadcast. Follow these rules:
 
 ## What Isaac should check on the radio
 
-1. Copy the files as shown above: `music_pico/lib` to `/lib`,
-   `music_pico/code.py` to the Music Pico top folder, and `.mid` files to
-   `/midi`. Copy the DJ files to the DJ Pico.
+1. Copy the files as shown above: paste `music_pico/code.py` into
+   `CIRCUITPY/code.py` on the Music Pico, and put `.mid` files in `/midi`.
+   Copy the DJ files to the DJ Pico.
 2. Plug USB into the **DJ Pico** only. The Music Pico is powered through
    `VSYS` and starts playing, and the DJ Pico's console should show the ready
    message.
@@ -480,10 +474,10 @@ for that kind of tiny broadcast. Follow these rules:
   20 to 40 cm wire. Keep the wire straight and away from metal.
 - Check the 4 jumper wires, especially **GND pin 38 to GND pin 38** and
   **DJ VBUS pin 40 to Music VSYS pin 39**.
-- Check that the Music Pico has `code.py` and `lib/adafruit_midi_parser.py`
-  in the right places, and that `/midi` has at least one readable `.mid`
-  file. If `/midi` is empty or has no readable file (or the library is
-  missing), the Music Pico stays idle and prints a message over USB serial.
+- Check that the Music Pico has `code.py` at the top of `CIRCUITPY`, and
+  that `/midi` has at least one readable `.mid` file. If `/midi` is empty or
+  has no readable file, the Music Pico stays idle and prints a message over
+  USB serial.
 - Press the **RESET** button on the Music Pico once after power is applied.
 - Check that the Music Pico's GP15 (pin 20) wire is on the correct pin, not
   one pin off.
@@ -501,8 +495,8 @@ for that kind of tiny broadcast. Follow these rules:
   `[music] no readable .mid files in /midi; waiting for a readable .mid file`
   and stays idle. It checks `/midi` again about once per second, so adding a
   working `.mid` file starts it without a reset.
-- Check that `/lib/adafruit_midi_parser.py` exists on the **Music Pico**
-  only. The DJ Pico does not need it.
+- Make sure `/code.py` on the Music Pico is the full new file. The MIDI
+  parser is built into it, so no `/lib` folder is needed.
 - While idle, a new `.mid` file in `/midi` is found without a reset. If the
   Music Pico is already playing and you want to read the sorted list again,
   press RESET on the Music Pico.
@@ -524,8 +518,8 @@ for that kind of tiny broadcast. Follow these rules:
 
 | File | Purpose |
 | --- | --- |
-| `music_pico/code.py` | Music Pico: PIO AM carrier, DMA note player, `/midi` loading with `adafruit_midi_parser`, compact note arrays, UART command handler. Copy as `code.py`. |
-| `music_pico/lib/adafruit_midi_parser.py` | Adafruit MIDI parser library **1.3.0**, unmodified, MIT license. Copy the `lib` folder to the Music Pico's `/lib` only. |
+| `music_pico/code.py` | Music Pico: PIO AM carrier, DMA note player, `/midi` loading with the built-in Adafruit MIDI parser, compact note arrays, UART command handler. Paste this whole file into `CIRCUITPY/code.py`. |
+| `music_pico/lib/adafruit_midi_parser.py` | Adafruit MIDI parser library **1.3.0**, unmodified source copy with MIT license. The same code is built into `music_pico/code.py`; not needed on the Pico. |
 | `dj_pico/code.py` | DJ Pico: console commands, robot voice, UART sender, automatic breaks. Copy as `code.py`. No library needed. |
 | `dj_pico/lines.py` | Editable station ID and DJ lines. Copy to the DJ Pico top folder. |
 | `tools/midi_to_notes.py` | Offline MIDI to `(frequency_hz, duration_ms)` converter for inspecting the note table (Python 3, no extra modules). Not needed on either Pico. |
@@ -542,16 +536,17 @@ boards):
 
 - **Syntax:** `python3 -m py_compile` passed for every Python file in the
   repo, including the vendored `music_pico/lib/adafruit_midi_parser.py`.
-- **Library:** `adafruit_midi_parser.py` is the official version **1.3.0** from
-  the Adafruit CircuitPython Library Bundle release **20261217** (Python
-  source bundle; SHA-256
-  `ffb8f5d8eba863d7e6659fc77b58542f8b540d5b7d430804a49840a2fc8bd84c`). It
-  imports in plain Python (`__version__ == "1.3.0"`) and uses only built-in
-  `time` plus optional typing names. It was **not** run on a real CircuitPython
-  board here.
+- **Library:** the embedded parser in `music_pico/code.py` is the official
+  version **1.3.0** from the Adafruit CircuitPython Library Bundle release
+  **20261217** (Python source bundle; SHA-256
+  `ffb8f5d8eba863d7e6659fc77b58542f8b540d5b7d430804a49840a2fc8bd84c`). The
+  library code is unchanged and uses only built-in `time` plus optional
+  typing names. The simulator loaded it from `code.py` and saw
+  `__version__ == "1.3.0"`. It was **not** run on a real CircuitPython board
+  here.
 - **MIDI parsing and playback:** `python3 tools/uart_sim.py` copies the two
   real MIDI files into a temporary `/midi` folder and runs the real
-  `music_pico/code.py` with the vendored parser. Results:
+  `music_pico/code.py` with its built-in parser and no `/lib` folder. Results:
   - `deltarune-ish.mid`: **128 notes** (+ 0 rests, 128 entries); first notes
     `(587, 188), (698, 188), (880, 188), (1047, 188), ...`. Full table matches
     `tools/midi_to_notes.py`.
@@ -573,16 +568,15 @@ boards):
     idle. A folder with only a broken `.mid` prints the file name and stays
     idle. In both cases, adding a good `.mid` file later is found by the idle
     check and plays without a reset.
-  - With `adafruit_midi_parser` missing from `/lib`, it prints the missing
-    library message and stays idle. When the library becomes importable
-    again, the idle check starts the music without a reset.
+  - The simulator has no `/lib` folder on its Python path, so the parser
+    must come from inside `code.py`; it is not a separate module.
   - A break sent while idle plays and returns to idle.
   - `preferred.mid` is picked at boot, while `song 1` and `song 2` still use
     sorted order.
   - A weakref check shows the parser instance is released after loading
     (the loader deletes it and calls `gc.collect()`).
-  - The simulated 8-word PIO FIFO has **0 underruns** over about 10.7 seconds
-    of simulated audio.
+  - The simulated 8-word PIO FIFO has **0 underruns** over 12 seconds of
+    simulated time.
 
 ### Not tested
 
@@ -593,7 +587,8 @@ tested on real hardware:
 - real CircuitPython timing and DMA playback on a Pico 2 W;
 - real RAM use of `adafruit_midi_parser` on a Pico 2 W, or the real
   `MemoryError` limit for `.mid` file size;
-- importing `adafruit_midi_parser.py` on a real CircuitPython board;
+- loading the full `code.py` with the embedded parser on a real
+  CircuitPython board;
 - real USB serial typing in Thonny;
 - the actual pins, power link, or UART crossover on real boards.
 
