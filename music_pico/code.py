@@ -1,15 +1,19 @@
 """K-ISAAC 1000 AM - music Pico (AM transmitter).
 
-Copy this file (as code.py), songs.py, lib/adafruit_midi_parser.py, and your
-.mid files (in a midi folder) to the music Pico. The radio signal comes out
-of GP15 (physical pin 20). Attach a 20 to 40 cm plain jumper wire there as
-the antenna. The DJ Pico needs no library.
+Copy this file (as code.py), lib/adafruit_midi_parser.py, and your .mid files
+(in a midi folder) to the music Pico. The radio signal comes out of GP15
+(physical pin 20). Attach a 20 to 40 cm plain jumper wire there as the
+antenna. The DJ Pico needs no library.
 
 At boot this file lists the .mid files in /midi in sorted order, picks the
 first one (or preferred.mid if it exists), parses it once with
 adafruit_midi_parser, and copies only compact note arrays into RAM. The
 parser and its events are deleted and gc.collect() runs before playback.
-songs.py is a fallback used only when /midi has no readable .mid file.
+
+If /midi is missing or empty, or no .mid file can be read, or the parser
+library is missing, the Music Pico prints a clear message over USB serial
+and stays running idle. It checks /midi again about once per second, so a
+.mid file added later starts playing without a reset.
 
 The carrier is made by a PIO state machine. Each 32-bit word sent to the PIO
 is (number_of_carrier_cycles << 1) | carrier_on. One carrier cycle is one
@@ -33,12 +37,10 @@ import busio
 import rp2pio
 import supervisor
 
-import songs
-
 try:
     import adafruit_midi_parser
 except ImportError:
-    adafruit_midi_parser = None       # fall back to songs.py if /lib is missing
+    adafruit_midi_parser = None       # stay idle and wait for the library
 
 # ---------------------------------------------------------------------------
 # CARRIER FREQUENCY
@@ -59,7 +61,6 @@ UART_RX_PIN = board.GP1         # physical pin 2  (comes from DJ Pico GP0/pin 1)
 UART_BAUDRATE = 115200
 
 # Sound settings.
-DEFAULT_SONG = 1                # 1 = first song in songs.py
 NOTE_GAP_MS = 10                # short quiet gap inside each note slot
 NOTE_ENV_MS = 12                # soft attack and release
 SONG_LOOP_GAP_MS = 700          # pause after a song before it loops
@@ -81,6 +82,7 @@ RX_TIMEOUT_S = 1.5              # drop a half-received line if the DJ is unplugg
 MIDI_DIR = "/midi"
 MIDI_EXTENSION = ".mid"
 PREFERRED_MIDI = "preferred.mid"  # optional: start with this file at boot
+IDLE_SCAN_INTERVAL_S = 1.0      # while idle, check /midi again at this rate
 DRUM_CHANNEL = 9                # MIDI channel 10 (zero-based 9) is drums
 REST_GAP_MS = 250.0             # gaps longer than this become (0, rest_ms) rests
 
@@ -174,23 +176,11 @@ def create_transmitter():
     )
 
 
-def song_note_count(song):
-    """Number of sounding notes in a song dict (MIDI file or songs.py)."""
-    if "note_count" in song:
-        return song["note_count"]
-    count = 0
-    for note in song["notes"]:
-        if note[0] > 0:
-            count += 1
-    return count
-
-
 class SongEvents:
     """Reusable iterable of sound events for one song.
 
-    A MIDI song stores compact arrays (freqs, durations); a songs.py fallback
-    stores (freq, duration_ms) tuples. The player never builds a big event
-    list for a MIDI file.
+    A MIDI song stores compact arrays (freqs, durations). The player never
+    builds a big event list for a MIDI file.
     """
 
     def __init__(self, song):
@@ -198,24 +188,15 @@ class SongEvents:
 
     def __iter__(self):
         song = self.song
-        freqs = song.get("freqs")
-        if freqs is not None:
-            durations = song["durations"]
-            for index in range(len(freqs)):
-                freq = freqs[index]
-                duration_ms = durations[index]
-                if freq > 0:
-                    yield (freq, duration_ms, NOTE_GAP_MS, NOTE_ENV_MS)
-                else:
-                    yield (0, duration_ms, 0, 0)
-        else:
-            for note in song["notes"]:
-                freq = note[0]
-                duration_ms = note[1]
-                if freq > 0:
-                    yield (freq, duration_ms, NOTE_GAP_MS, NOTE_ENV_MS)
-                else:
-                    yield (0, duration_ms, 0, 0)
+        freqs = song["freqs"]
+        durations = song["durations"]
+        for index in range(len(freqs)):
+            freq = freqs[index]
+            duration_ms = durations[index]
+            if freq > 0:
+                yield (freq, duration_ms, NOTE_GAP_MS, NOTE_ENV_MS)
+            else:
+                yield (0, duration_ms, 0, 0)
         yield (0, SONG_LOOP_GAP_MS, 0, 0)
 
 
@@ -732,9 +713,10 @@ class MusicStation:
         self.breaks_played = 0
         self.dma_buffer = None          # buffer the DMA is reading (keep it alive)
 
-        self.midi_files = list_midi_files(MIDI_DIR)
-        self.using_fallback = False
+        self.midi_files = []
         self.current_song = None
+        self._last_attempt = None
+        self._last_scan_time = time.monotonic()
 
         self._rx = bytearray()
         self._rx_overflow = False
@@ -743,43 +725,66 @@ class MusicStation:
         self._start_first_song()
         self._log_ready()
 
-    def song_count(self):
-        if self.using_fallback:
-            return len(songs.SONGS)
-        return len(self.midi_files)
+    def _refresh_midi_files(self):
+        """Re-import the parser if needed and list /midi again."""
+        global adafruit_midi_parser
+        if adafruit_midi_parser is None:
+            try:
+                import adafruit_midi_parser
+            except ImportError:
+                adafruit_midi_parser = None
+        self.midi_files = list_midi_files(MIDI_DIR)
+
+    def _scan_and_try_start(self, force=False):
+        """Try to start a .mid file when idle. Return True if one started."""
+        self._refresh_midi_files()
+        signature = (tuple(self.midi_files), adafruit_midi_parser is not None)
+        if not force and signature == self._last_attempt:
+            return False
+        self._last_attempt = signature
+
+        if adafruit_midi_parser is None:
+            log("[music] adafruit_midi_parser is missing from /lib; waiting for the library")
+            return False
+        if not self.midi_files:
+            log("[music] no .mid files in /midi; waiting for a .mid file")
+            return False
+
+        log("[music] midi folder: %d file(s): %s" %
+            (len(self.midi_files), ", ".join(self.midi_files)))
+        start = 0
+        for index in range(len(self.midi_files)):
+            if self.midi_files[index].lower() == PREFERRED_MIDI:
+                start = index
+                break
+        if self.midi_files[start].lower() == PREFERRED_MIDI:
+            log("[music] preferred.mid found; starting with it")
+        if self._switch_to_midi(start, announce=False):
+            return True
+        log("[music] no readable .mid files in /midi; waiting for a readable .mid file")
+        return False
 
     def _start_first_song(self):
-        if self.midi_files:
-            log("[music] midi folder: %d file(s): %s" %
-                (len(self.midi_files), ", ".join(self.midi_files)))
-        else:
-            log("[music] midi folder empty or missing (%s)" % MIDI_DIR)
+        self._scan_and_try_start(force=True)
 
-        if self.midi_files and adafruit_midi_parser is not None:
-            start = 0
-            for index in range(len(self.midi_files)):
-                if self.midi_files[index].lower() == PREFERRED_MIDI:
-                    start = index
-                    break
-            if self.midi_files[start].lower() == PREFERRED_MIDI:
-                log("[music] preferred.mid found; starting with it")
-            if self._switch_to_midi(start, announce=False):
-                return
-            log("[music] no readable .mid file; using songs.py fallback")
-        elif self.midi_files:
-            log("[music] adafruit_midi_parser is missing from /lib; using songs.py fallback")
-        else:
-            log("[music] using songs.py fallback")
-        self._switch_to_fallback(DEFAULT_SONG - 1, announce=False)
+    def _poll_idle(self):
+        """While idle, look for new .mid files without needing a reset."""
+        now = time.monotonic()
+        if now - self._last_scan_time < IDLE_SCAN_INTERVAL_S:
+            return
+        self._last_scan_time = now
+        if self._scan_and_try_start():
+            song = self.current_song
+            log("[music] found a readable .mid file; playing song %d: %s (%d notes)" %
+                (self.song_index + 1, song["name"], song["note_count"]))
 
     def _log_ready(self):
-        song = self.current_song
         log("[music] K-ISAAC music Pico ready")
         log("[music] antenna GP15 (pin 20), carrier %d Hz, UART %d baud" %
             (CARRIER_HZ, UART_BAUDRATE))
-        if self.using_fallback:
-            log("[music] playing song %d: %s (%d notes, songs.py fallback)" %
-                (self.song_index + 1, song["name"], song_note_count(song)))
+        song = self.current_song
+        if song is None:
+            log("[music] idle: waiting for .mid files in /midi")
         else:
             log("[music] playing song %d: %s (%d notes)" %
                 (self.song_index + 1, song["name"], song["note_count"]))
@@ -787,20 +792,6 @@ class MusicStation:
     def _new_music_stream(self):
         events = SongEvents(self.current_song)
         self.music_stream = ChunkStream(tone_chunks(events, loop=True))
-
-    def _switch_to_fallback(self, index, announce=True):
-        if index < 0 or index >= len(songs.SONGS):
-            log("[music] fallback song %d does not exist; ignored" % (index + 1))
-            return False
-        self.using_fallback = True
-        self.song_index = index
-        self.current_song = songs.SONGS[index]
-        self._new_music_stream()
-        if announce:
-            log("[music] song %d: %s (%d notes, songs.py fallback)" %
-                (index + 1, self.current_song["name"],
-                 song_note_count(self.current_song)))
-        return True
 
     def _try_midi_index(self, index, announce=True):
         name = self.midi_files[index]
@@ -822,7 +813,6 @@ class MusicStation:
                     (name, error))
             gc.collect()
             return False
-        self.using_fallback = False
         self.song_index = index
         self.current_song = song
         self._new_music_stream()
@@ -843,18 +833,25 @@ class MusicStation:
         return False
 
     def set_song(self, number, announce=True):
-        """Switch to song number (1-based) in the current playlist."""
-        if self.using_fallback:
-            return self._switch_to_fallback(number - 1, announce)
-        if len(self.midi_files) == 0:
-            return False
+        """Switch to song number (1-based) in the sorted /midi list."""
+        if self.current_song is None:
+            self._refresh_midi_files()
+            if adafruit_midi_parser is None:
+                log("[music] adafruit_midi_parser is missing from /lib; song %d ignored" % number)
+                return False
+            if not self.midi_files:
+                log("[music] song %d ignored: no .mid files in /midi" % number)
+                return False
         if number < 1 or number > len(self.midi_files):
             log("[music] song %d does not exist (only %d .mid file(s)); ignored" %
                 (number, len(self.midi_files)))
             return False
         if self._switch_to_midi(number - 1, announce):
             return True
-        log("[music] no readable .mid file for song %d; keeping current music" % number)
+        if self.current_song is None:
+            log("[music] no readable .mid file for song %d; still waiting" % number)
+        else:
+            log("[music] no readable .mid file for song %d; keeping current music" % number)
         return False
 
     def start_break(self, jingle_id, blip_ms, freqs):
@@ -949,6 +946,11 @@ class MusicStation:
             # reads it. The FIFO may still hold a few words of audio.
             self.dma_buffer = None
 
+        if self.mode == "music" and self.current_song is None:
+            self._poll_idle()
+            if self.current_song is None:
+                return
+
         if self.dma_buffer is None:
             started = False
             if self.mode == "break":
@@ -962,10 +964,14 @@ class MusicStation:
                     self.mode = "music"
                     self.break_stream = None
                     self.break_info = None
-                    log("[music] break done; back to song %d: %s" %
-                        (self.song_index + 1, self.current_song["name"]))
+                    if self.current_song is None:
+                        log("[music] break done; waiting for .mid files in /midi")
+                    else:
+                        log("[music] break done; back to song %d: %s" %
+                            (self.song_index + 1, self.current_song["name"]))
 
-            if not started and self.mode == "music":
+            if (not started and self.mode == "music"
+                    and self.current_song is not None):
                 buf = self.music_stream.take()
                 if buf is None:
                     # Songs loop forever, so this is only a safety net.
@@ -976,7 +982,7 @@ class MusicStation:
         # Build the next buffer while DMA plays the current one.
         if self.mode == "break":
             self.break_stream.pull()
-        else:
+        elif self.current_song is not None:
             self.music_stream.pull()
 
 
