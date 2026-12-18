@@ -21,16 +21,14 @@ no extra library.
 1. Drag the folder `music_pico/lib` to the Music Pico's `CIRCUITPY` drive, so
    the file lands at `/lib/adafruit_midi_parser.py`.
 2. Copy `music_pico/code.py` to `CIRCUITPY/code.py` on the Music Pico.
-3. Copy `music_pico/songs.py` to `CIRCUITPY/songs.py` on the Music Pico. This
-   is only the fallback; copy it too.
-4. Make a folder `midi` at the top of the Music Pico's drive: `CIRCUITPY/midi`.
-5. Put your `.mid` files inside `CIRCUITPY/midi`.
-6. Optional: to start with one particular tune, also copy that tune to
+3. Make a folder `midi` at the top of the Music Pico's drive: `CIRCUITPY/midi`.
+4. Put your `.mid` files inside `CIRCUITPY/midi`.
+5. Optional: to start with one particular tune, also copy that tune to
    `CIRCUITPY/midi/preferred.mid`. At boot the Music Pico picks
    `preferred.mid` if it exists; otherwise it picks the first `.mid` in
    sorted name order. `song 1` and `song 2` still mean the 1st and 2nd `.mid`
    in sorted name order.
-7. On the DJ Pico, copy `dj_pico/code.py` to `CIRCUITPY/code.py` and
+6. On the DJ Pico, copy `dj_pico/code.py` to `CIRCUITPY/code.py` and
    `dj_pico/lines.py` to `CIRCUITPY/lines.py`. Do not copy anything to `/lib`
    on the DJ Pico.
 
@@ -40,7 +38,6 @@ no extra library.
 | --- | --- | --- |
 | **Music Pico** | `music_pico/lib` (folder) | `lib/` (creates `/lib/adafruit_midi_parser.py`) |
 | **Music Pico** | `music_pico/code.py` | `code.py` |
-| **Music Pico** | `music_pico/songs.py` | `songs.py` (fallback only) |
 | **Music Pico** | your own `.mid` files | `midi/` (create this folder) |
 | **Music Pico** | optional `preferred.mid` | `midi/preferred.mid` |
 | **DJ Pico** | `dj_pico/code.py` | `code.py` |
@@ -53,9 +50,14 @@ no extra library.
 - The Music Pico prints boot messages, the sorted `.mid` list, and error
   messages over USB serial only when its USB port is connected to a computer.
   In normal use it runs without USB and skips printing.
-- Copy `songs.py` for the fallback. Without `/midi` files or without the
-  library, the Music Pico plays the two built-in fallback tunes from
-  `songs.py`.
+- **The Music Pico needs only three things:** `/code.py`,
+  `/lib/adafruit_midi_parser.py`, and `/midi/*.mid`. It does not need
+  `songs.py` or any other file.
+- If `/midi` is missing or empty, or no `.mid` file can be read, or the
+  parser library is missing, the Music Pico prints a clear message over USB
+  serial and stays running idle. While idle it checks `/midi` again about
+  once per second, so a `.mid` file added later starts playing without a
+  reset.
 
 > **Plug the USB cable into the DJ Pico during normal use.** The DJ Pico needs
 > USB for the serial console (status messages and typed commands). Its `VBUS`
@@ -106,7 +108,6 @@ Do one Pico at a time.
    is not connected yet). In Thonny, choose the CircuitPython interpreter and
    the port for this Pico.
    - Copy `music_pico/code.py` to `CIRCUITPY/code.py` (replace the old one).
-   - Copy `music_pico/songs.py` to `CIRCUITPY/songs.py`.
    - Copy the folder `music_pico/lib` to the top of `CIRCUITPY`, so
      `CIRCUITPY/lib/adafruit_midi_parser.py` exists. You can also make a `lib`
      folder and copy the file into it.
@@ -178,12 +179,15 @@ For each file the Music Pico:
    `gc.collect()`. The parser and events are **not** kept while the song plays.
 7. Plays the compact arrays through the same DMA/PIO AM engine as before.
 
-The two built-in songs in `music_pico/songs.py` are used **only** as a
-fallback when `/midi` is empty, missing, or has no readable `.mid` file. If
-the library `adafruit_midi_parser` is missing from `/lib`, the Music Pico also
-falls back to `songs.py` and prints a message over USB serial. The fallback
-`song 1` and `song 2` are the old Deltarune-ish and The World Revolving-ish
-tables.
+The Music Pico has no built-in songs and no `songs.py`. It needs only
+`/midi/*.mid`. If `/midi` is missing or empty, it stays idle and prints
+`[music] no .mid files in /midi; waiting for a .mid file` over USB serial.
+If `/midi` has files but none can be read, it prints each failure and then
+`[music] no readable .mid files in /midi; waiting for a readable .mid file`.
+If `adafruit_midi_parser` is missing from `/lib`, it prints
+`[music] adafruit_midi_parser is missing from /lib; waiting for the library`
+and stays idle. In all these cases it keeps checking about once per second,
+so adding a `.mid` file (or the library) later works without a reset.
 
 ### If a `.mid` file is too big or bad
 
@@ -198,9 +202,12 @@ tables.
   ```
 
 - It then **skips to the next `.mid`** in sorted order and tries that file.
-  At boot, if every `.mid` fails, it falls back to `songs.py`. A typed
-  `song 2` that fails skips to the next readable `.mid`; if none can be read,
-  the current music keeps playing.
+  At boot, if every `.mid` fails, it prints
+  `[music] no readable .mid files in /midi; waiting for a readable .mid file`
+  and stays idle. It checks `/midi` again about once per second, so adding a
+  working `.mid` file starts it without a reset. A typed `song 2` that fails
+  skips to the next readable `.mid`; if none can be read, the current music
+  keeps playing (or the Music Pico stays idle if it was idle).
 - A broken or non-MIDI file is handled the same way: it prints a message with
   the file name, skips to the next `.mid`, and does not crash into the REPL.
 - These messages appear over the Music Pico's USB serial when its USB port is
@@ -213,8 +220,7 @@ changes, and avoid long files with thousands of note events. The two test
 files are about 6 KB (`deltarune-ish.mid`) and 50 KB
 (`the-world-revolving-ish.mid`). Both worked in the plain-Python simulator,
 but **the 50 KB file was not tested on a real Pico 2 W**. If a file gives a
-`MemoryError` message, try a smaller `.mid` or use the offline converter to
-put it in `songs.py` as a fallback.
+`MemoryError` message, try a smaller `.mid` file.
 
 ## Commands for the DJ Pico
 
@@ -314,31 +320,11 @@ SOFTWARE.
 I did not change the library file. Do not edit `/lib/adafruit_midi_parser.py`
 on the board unless you mean to fork it.
 
-## The offline fallback: `music_pico/songs.py`
+## Offline converter: `tools/midi_to_notes.py`
 
-`songs.py` keeps the two prebuilt note tables used when `/midi` has no
-readable `.mid` file.
-
-| Song | Name | Notes | Length | Used when |
-| --- | --- | --- | --- | --- |
-| **1** | **Deltarune-ish** | **128 notes** | about **24.0 s** per loop | `/midi` is empty or has no readable `.mid` |
-| **2** | The World Revolving-ish | 667 notes + 2 rests | about 146.3 s per loop | `song 2` is typed while in fallback |
-
-Both fallback tunes came from Isaac's MIDI files, downloaded on 2026-12-17:
-
-- `https://isaacdasigma.github.io/looplab/songs/deltarune-ish.mid`
-  (track 1, "Lead")
-- `https://isaacdasigma.github.io/songs/midi/the-world-revolving-ish.mid`
-  (track 1, "lead")
-
-The long Deltarune-ish file (`deltarune-ish-full.mid`, track 2 "Lead", 488
-notes) also exists but is not used in `songs.py`.
-
-### Convert another MIDI file for the fallback
-
-`tools/midi_to_notes.py` is a small Python 3 tool with no third-party modules.
-It is the offline path for updating `songs.py`. The normal path is to put
-`.mid` files in `/midi` on the Pico.
+The Music Pico does not use this tool. It reads `.mid` files directly from
+`/midi`. The tool is only a Python 3 helper (no extra modules) that shows the
+same `(frequency_hz, duration_ms)` note table that the Music Pico builds.
 
 ```text
 python3 tools/midi_to_notes.py --list song.mid
@@ -352,9 +338,6 @@ python3 tools/midi_to_notes.py song.mid --track 2 --name "My Song" --out notes.t
   become `(0, rest_ms)` rests.
 - Use `--pick lowest` to keep the lowest note instead of the highest when
   notes start together.
-- To update the fallback, copy the printed tuple into `SONGS` in
-  `music_pico/songs.py`, then update `SONG_COUNT` in `dj_pico/code.py` if
-  needed.
 
 ## Change the carrier frequency
 
@@ -419,7 +402,7 @@ BREAK 2 90 440 587 659 698 ...
 ```
 
 - `SONG n` switches the Music Pico to `.mid` number `n` in sorted order in
-  `/midi` (or to fallback song `n` when `songs.py` is active).
+  `/midi`. If the Music Pico is idle, it checks `/midi` again first.
 - `BREAK <jingle> <blip_ms> <freq1> <freq2> ...` makes the Music Pico pause the
   music, play the jingle for that break, play one blip per pitch, and resume
   the current `.mid`.
@@ -461,8 +444,8 @@ for that kind of tiny broadcast. Follow these rules:
 ## What Isaac should check on the radio
 
 1. Copy the files as shown above: `music_pico/lib` to `/lib`,
-   `music_pico/code.py` and `music_pico/songs.py` to the Music Pico top
-   folder, and `.mid` files to `/midi`. Copy the DJ files to the DJ Pico.
+   `music_pico/code.py` to the Music Pico top folder, and `.mid` files to
+   `/midi`. Copy the DJ files to the DJ Pico.
 2. Plug USB into the **DJ Pico** only. The Music Pico is powered through
    `VSYS` and starts playing, and the DJ Pico's console should show the ready
    message.
@@ -497,10 +480,10 @@ for that kind of tiny broadcast. Follow these rules:
   20 to 40 cm wire. Keep the wire straight and away from metal.
 - Check the 4 jumper wires, especially **GND pin 38 to GND pin 38** and
   **DJ VBUS pin 40 to Music VSYS pin 39**.
-- Check that the Music Pico has `code.py`, `songs.py`, and
-  `lib/adafruit_midi_parser.py` in the right places, and that `/midi` has at
-  least one `.mid` file. If `/midi` has no readable file, the fallback
-  `songs.py` plays.
+- Check that the Music Pico has `code.py` and `lib/adafruit_midi_parser.py`
+  in the right places, and that `/midi` has at least one readable `.mid`
+  file. If `/midi` is empty or has no readable file (or the library is
+  missing), the Music Pico stays idle and prints a message over USB serial.
 - Press the **RESET** button on the Music Pico once after power is applied.
 - Check that the Music Pico's GP15 (pin 20) wire is on the correct pin, not
   one pin off.
@@ -514,12 +497,15 @@ for that kind of tiny broadcast. Follow these rules:
 - Connect the Music Pico's USB to Thonny and look for a message. A file that
   is too big prints `[music] <name>.mid is too big to parse (MemoryError);
   skipping to next .mid` and is skipped. Try a smaller `.mid`.
-- If every `.mid` fails, the Music Pico falls back to `songs.py` and prints
-  that it is using the fallback. The station still plays.
+- If every `.mid` fails, the Music Pico prints
+  `[music] no readable .mid files in /midi; waiting for a readable .mid file`
+  and stays idle. It checks `/midi` again about once per second, so adding a
+  working `.mid` file starts it without a reset.
 - Check that `/lib/adafruit_midi_parser.py` exists on the **Music Pico**
   only. The DJ Pico does not need it.
-- Press RESET on the Music Pico after adding or removing `.mid` files. The
-  file list is read at boot.
+- While idle, a new `.mid` file in `/midi` is found without a reset. If the
+  Music Pico is already playing and you want to read the sorted list again,
+  press RESET on the Music Pico.
 
 ### If the DJ commands do not work
 
@@ -540,11 +526,10 @@ for that kind of tiny broadcast. Follow these rules:
 | --- | --- |
 | `music_pico/code.py` | Music Pico: PIO AM carrier, DMA note player, `/midi` loading with `adafruit_midi_parser`, compact note arrays, UART command handler. Copy as `code.py`. |
 | `music_pico/lib/adafruit_midi_parser.py` | Adafruit MIDI parser library **1.3.0**, unmodified, MIT license. Copy the `lib` folder to the Music Pico's `/lib` only. |
-| `music_pico/songs.py` | Fallback note tables used only when `/midi` has no readable `.mid` file. Copy to the Music Pico top folder. |
 | `dj_pico/code.py` | DJ Pico: console commands, robot voice, UART sender, automatic breaks. Copy as `code.py`. No library needed. |
 | `dj_pico/lines.py` | Editable station ID and DJ lines. Copy to the DJ Pico top folder. |
-| `tools/midi_to_notes.py` | Offline MIDI to `(frequency_hz, duration_ms)` converter for updating the fallback `songs.py` (Python 3, no extra modules). |
-| `tools/uart_sim.py` | Plain-Python test of `/midi` parsing, fallback, MemoryError skip, UART protocol, PIO FIFO and DMA playback. |
+| `tools/midi_to_notes.py` | Offline MIDI to `(frequency_hz, duration_ms)` converter for inspecting the note table (Python 3, no extra modules). Not needed on either Pico. |
+| `tools/uart_sim.py` | Plain-Python test of `/midi` parsing, idle waiting, MemoryError skip, UART protocol, PIO FIFO and DMA playback. |
 | `README.md` | This guide. |
 | `.gitignore` | Ignores Python caches and local `downloads/`. |
 
@@ -584,8 +569,14 @@ boards):
     ignored; an automatic DJ break works.
   - A fake `MemoryError` for `00-big.mid` prints a message with that file
     name and skips to `01-good.mid`.
-  - An empty `/midi` folder falls back to `songs.py`; a folder with only a
-    broken `.mid` also falls back to `songs.py`.
+  - An empty `/midi` folder prints `[music] no .mid files in /midi` and stays
+    idle. A folder with only a broken `.mid` prints the file name and stays
+    idle. In both cases, adding a good `.mid` file later is found by the idle
+    check and plays without a reset.
+  - With `adafruit_midi_parser` missing from `/lib`, it prints the missing
+    library message and stays idle. When the library becomes importable
+    again, the idle check starts the music without a reset.
+  - A break sent while idle plays and returns to idle.
   - `preferred.mid` is picked at boot, while `song 1` and `song 2` still use
     sorted order.
   - A weakref check shows the parser instance is released after loading
