@@ -21,7 +21,9 @@ It checks:
   7. An automatic DJ break works.
   8. Parsed notes for both real .mid files match tools/midi_to_notes.py.
   9. A fake MemoryError in one .mid prints its name, skips to the next .mid.
- 10. An empty /midi folder falls back to songs.py.
+ 10. An empty /midi folder, a bad-only /midi folder, and a missing parser
+     library stay idle with a clear message; a .mid added later starts
+     without a reset.
  11. preferred.mid is picked at boot; song 1/2 still use sorted order.
  12. The PIO FIFO never runs dry, and the parser is released after loading.
 
@@ -240,6 +242,14 @@ class FakeStateMachine:
         if self.current is None and self.fifo:
             self._start_next(now)
 
+    def stop(self):
+        """Stop simulating this state machine so later clock jumps do not underrun."""
+        self.fifo.clear()
+        self.current = None
+        self.dma_buffer = None
+        self.dma_index = 0
+        self._pending = 0
+
     def background_write(self, once=None, loop=None, loop2=None, swap=False):
         if loop is not None or loop2 is not None:
             raise NotImplementedError("uart_sim models background_write(once=...)")
@@ -418,10 +428,8 @@ def extract_break_slice(timeline, mark_before, mark_end):
 # ---------------------------------------------------------------------------
 
 def song_table(song):
-    """Return a list of (freq, ms) pairs from a loaded or fallback song."""
-    if "freqs" in song:
-        return list(zip(song["freqs"], song["durations"]))
-    return list(song["notes"])
+    """Return a list of (freq, ms) pairs from a loaded song."""
+    return list(zip(song["freqs"], song["durations"]))
 
 
 def run_simulation():
@@ -466,7 +474,6 @@ def run_simulation():
     dj_uart = dj.open_uart()
     dj_station = dj.DjStation(dj_uart)
 
-    import songs
     import lines
 
     results = {}
@@ -491,7 +498,6 @@ def run_simulation():
 
     # --- MIDI folder boot checks -----------------------------------------
     assert station.midi_files == list(REAL_MIDI_NAMES), station.midi_files
-    assert not station.using_fallback
     assert station.song_index == 0
     assert station.current_song["name"] == REAL_MIDI_NAMES[0]
     boot_table = song_table(station.current_song)
@@ -635,7 +641,6 @@ def run_simulation():
     console.feed("song 2\r")
     run_until(lambda: (station.song_index == 1 and
                        station.current_song["name"] == REAL_MIDI_NAMES[1]), 3000)
-    assert not station.using_fallback
     assert station.midi_files[station.song_index] == REAL_MIDI_NAMES[1]
     song2_table = song_table(station.current_song)
     assert song2_table == old_tables[REAL_MIDI_NAMES[1]], \
@@ -754,7 +759,6 @@ def run_simulation():
     assert "00-big.mid" in skip_text, skip_text
     assert "MemoryError" in skip_text, skip_text
     assert "skipping" in skip_text, skip_text
-    assert not skip_station.using_fallback
     assert skip_station.current_song["name"] == "01-good.mid"
     assert song_table(skip_station.current_song) == old_tables[REAL_MIDI_NAMES[0]]
     message_line = ""
@@ -766,34 +770,48 @@ def run_simulation():
         "loaded_after_skip": skip_station.current_song["name"],
     }
 
-    # --- 9. Empty /midi folder (and broken-only folder) -> songs.py ------
+    # --- 9. Idle states: empty /midi, bad-only /midi, missing library ---
+    transmitter.stop()       # main playback checks are done; idle tests use new transmitters
     empty_dir = temp_root / "empty_midi"
     empty_dir.mkdir()
     music.MIDI_DIR = str(empty_dir)
-    fallback_log = io.StringIO()
+    idle_log = io.StringIO()
     try:
-        with contextlib.redirect_stdout(fallback_log):
-            fallback_station = music.MusicStation(music_uart, transmitter)
-            fallback_song2_ok = fallback_station.set_song(2)
-    finally:
-        music.MIDI_DIR = old_midi_dir
-    fallback_text = fallback_log.getvalue()
-    assert fallback_station.using_fallback
-    assert fallback_song2_ok and fallback_station.song_index == 1
-    assert fallback_station.current_song["name"] == songs.SONGS[1]["name"]
-    assert list(fallback_station.current_song["notes"]) == list(songs.SONGS[1]["notes"])
-    assert "songs.py fallback" in fallback_text, fallback_text
+        with contextlib.redirect_stdout(idle_log):
+            idle_station = music.MusicStation(music_uart, music.create_transmitter())
+            idle_song_ignored = idle_station.set_song(1)
+            idle_station.handle_line("BREAK 1 90 440")
+        idle_text = idle_log.getvalue()
+        assert idle_station.current_song is None
+        assert not idle_song_ignored
+        assert idle_station.mode == "break"
+        assert "[music] no .mid files in /midi" in idle_text, idle_text
 
-    music.MIDI_DIR = str(empty_dir)
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            fallback_boot = music.MusicStation(music_uart, transmitter)
+        # A break while idle finishes and goes back to waiting.
+        for _ in range(20000):
+            clock.advance_us(TICK_US)
+            idle_station.step()
+            if idle_station.mode == "music":
+                break
+        assert idle_station.mode == "music"
+        assert idle_station.current_song is None
+
+        # Add a .mid later: no reset needed, the idle check finds it.
+        shutil.copyfile(source_dir / REAL_MIDI_NAMES[0],
+                        empty_dir / REAL_MIDI_NAMES[0])
+        recovery_log = io.StringIO()
+        with contextlib.redirect_stdout(recovery_log):
+            for _ in range(3000):
+                clock.advance_us(TICK_US)
+                idle_station.step()
+                if idle_station.current_song is not None:
+                    break
+        assert idle_station.current_song is not None
+        assert idle_station.current_song["name"] == REAL_MIDI_NAMES[0]
+        assert song_table(idle_station.current_song) == old_tables[REAL_MIDI_NAMES[0]]
+        assert "found a readable .mid file" in recovery_log.getvalue()
     finally:
         music.MIDI_DIR = old_midi_dir
-    assert fallback_boot.using_fallback
-    assert fallback_boot.song_index == 0
-    assert fallback_boot.current_song["name"] == songs.SONGS[0]["name"]
-    assert list(fallback_boot.current_song["notes"]) == list(songs.SONGS[0]["notes"])
 
     broken_dir = temp_root / "broken_midi"
     broken_dir.mkdir()
@@ -802,19 +820,70 @@ def run_simulation():
     broken_log = io.StringIO()
     try:
         with contextlib.redirect_stdout(broken_log):
-            broken_station = music.MusicStation(music_uart, transmitter)
+            broken_station = music.MusicStation(music_uart, music.create_transmitter())
+        broken_text = broken_log.getvalue()
+        assert broken_station.current_song is None
+        assert "broken.mid" in broken_text, broken_text
+        assert "waiting for a readable .mid file" in broken_text, broken_text
+
+        # Add a good file beside the bad one: the idle check recovers.
+        shutil.copyfile(source_dir / REAL_MIDI_NAMES[0], broken_dir / "good.mid")
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(3000):
+                clock.advance_us(TICK_US)
+                broken_station.step()
+                if broken_station.current_song is not None:
+                    break
+        assert broken_station.current_song["name"] == "good.mid"
+        assert song_table(broken_station.current_song) == old_tables[REAL_MIDI_NAMES[0]]
     finally:
         music.MIDI_DIR = old_midi_dir
-    assert broken_station.using_fallback
-    assert broken_station.current_song["name"] == songs.SONGS[0]["name"]
-    assert "broken.mid" in broken_log.getvalue()
-    results["fallback"] = {
-        "empty_folder_song": songs.SONGS[0]["name"],
-        "empty_folder_fallback": True,
-        "broken_only_folder_fallback": True,
-        "song2_fallback": songs.SONGS[1]["name"],
-        "shown_message": [line.strip() for line in fallback_text.splitlines()
-                          if "fallback" in line.lower()][:2],
+
+    # Missing parser library: stay idle with a message, then recover when the
+    # library becomes importable again (no reset).
+    lib_dir = temp_root / "lib_midi"
+    lib_dir.mkdir()
+    shutil.copyfile(source_dir / REAL_MIDI_NAMES[0], lib_dir / REAL_MIDI_NAMES[0])
+    saved_parser_module = sys.modules.get("adafruit_midi_parser")
+    original_parser_module = music.adafruit_midi_parser
+    music.MIDI_DIR = str(lib_dir)
+    music.adafruit_midi_parser = None
+    sys.modules["adafruit_midi_parser"] = None
+    lib_log = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(lib_log):
+            lib_station = music.MusicStation(music_uart, music.create_transmitter())
+            lib_song_ignored = lib_station.set_song(2)
+        lib_text = lib_log.getvalue()
+        assert lib_station.current_song is None
+        assert not lib_song_ignored
+        assert "adafruit_midi_parser is missing from /lib" in lib_text, lib_text
+    finally:
+        sys.modules["adafruit_midi_parser"] = saved_parser_module
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(3000):
+                clock.advance_us(TICK_US)
+                lib_station.step()
+                if lib_station.current_song is not None:
+                    break
+        assert lib_station.current_song is not None
+        assert lib_station.current_song["name"] == REAL_MIDI_NAMES[0]
+        assert music.adafruit_midi_parser is saved_parser_module
+    finally:
+        music.adafruit_midi_parser = original_parser_module
+        music.MIDI_DIR = old_midi_dir
+
+    results["idle"] = {
+        "empty_message": [line.strip() for line in idle_text.splitlines()
+                          if "no .mid files" in line][:1],
+        "empty_recovered_without_reset": idle_station.current_song["name"],
+        "broken_message": [line.strip() for line in broken_text.splitlines()
+                           if "broken.mid" in line][:1],
+        "broken_plus_good": broken_station.current_song["name"],
+        "missing_library_message": [line.strip() for line in lib_text.splitlines()
+                                    if "missing from /lib" in line][:1],
+        "library_recovered_without_reset": lib_station.current_song["name"],
     }
 
     # --- 10. preferred.mid boots first; song numbers stay alphabetical ---
@@ -941,11 +1010,17 @@ def main():
     item = results["memory_error"]
     print("PASS 8  MemoryError path: skipped big file, loaded %s" % item["loaded_after_skip"])
     print("        message: %s" % item["message"])
-    item = results["fallback"]
-    print("PASS 9  Empty /midi (and broken-only /midi) -> songs.py fallback: %s" %
-          item["empty_folder_song"])
-    print("        fallback song 2: %s; broken.mid was logged and skipped" %
-          item["song2_fallback"])
+    item = results["idle"]
+    print("PASS 9  Empty /midi stays idle and recovers when a .mid appears:")
+    print("        %s; later played %s without a reset" %
+          (item["empty_message"][0] if item["empty_message"] else "",
+           item["empty_recovered_without_reset"]))
+    print("        bad-only /midi logged %s; then loaded %s" %
+          (item["broken_message"][0] if item["broken_message"] else "",
+           item["broken_plus_good"]))
+    print("        missing library logged %s; then loaded %s" %
+          (item["missing_library_message"][0] if item["missing_library_message"] else "",
+           item["library_recovered_without_reset"]))
     item = results["preferred"]
     print("PASS 10 preferred.mid boots first (sorted #%d: %s); \"song 1\"=%s, \"song 2\"=%s" %
           (item["boot_index_in_sorted_list"], item["boot_file"],
